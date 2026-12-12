@@ -1,0 +1,44 @@
+[workspace]
+members = [
+  "crates/nyar-core",
+  "crates/nyar-protocol",
+  "crates/nyar-db",
+  "crates/nyar-pipeline",
+  "crates/nyar-server",
+  "crates/nyar-client",
+  "crates/nyar-ui-core",
+  "crates/nyar-cli",
+]
+exclude = [
+  "apps/cosmic",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/constxife/nyar"
+
+[workspace.dependencies]
+nyar-core = { path = "crates/nyar-core" }
+nyar-protocol = { path = "crates/nyar-protocol" }
+nyar-db = { path = "crates/nyar-db" }
+nyar-pipeline = { path = "crates/nyar-pipeline" }
+nyar-server = { path = "crates/nyar-server" }
+nyar-client = { path = "crates/nyar-client" }
+nyar-ui-core = { path = "crates/nyar-ui-core" }
+
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v7", "serde"] }

@@ -1,0 +1,858 @@
+use cosmic::Element;
+use cosmic::iced::{Alignment, Background, Border, Color, Length};
+use cosmic::widget;
+use nyar_core::{CardStatus, ChannelKind};
+use nyar_ui_core::{AppState, ConnectionState, Tone};
+
+use crate::message::{
+    CenterView, MOCK_MEMBERS, Message, PresenceStatus, RailTab, RightView, WorkspaceProfile,
+};
+use crate::widgets::popup::{PopupPlacement, anchored_popup, popup_card};
+use crate::widgets::{
+    BtnKind, SVG_BELL, SVG_CHAT, SVG_CLOSE, SVG_GEAR, SVG_PLUS, SVG_PULSE, TOKENS, alpha,
+    brand_mark, colored_caption, elevated_box, flat_hover_button_class, h_hairline, muted_caption,
+    nyar_button, to_color, tone_caption, tone_colors, tone_pill,
+};
+
+pub const RAIL_WIDTH: f32 = 68.0;
+
+fn presence_color(status: PresenceStatus) -> Color {
+    match status {
+        PresenceStatus::Online => to_color(TOKENS.success),
+        PresenceStatus::OnCall => to_color(TOKENS.danger),
+        PresenceStatus::Focus => to_color(TOKENS.warning),
+        PresenceStatus::Dnd => to_color(TOKENS.text_muted),
+    }
+}
+
+pub fn view_workspace_rail<'a>(
+    workspaces: &'a [WorkspaceProfile],
+    active_idx: usize,
+    active_tab: RailTab,
+    profile_menu_open: bool,
+) -> Element<'a, Message> {
+    let mut ws_col = widget::column::with_capacity(workspaces.len() + 1)
+        .spacing(12)
+        .align_x(Alignment::Center);
+
+    for (idx, ws) in workspaces.iter().enumerate() {
+        let is_active = idx == active_idx;
+        let inner: Element<'a, Message> = if ws.use_logo {
+            brand_mark()
+        } else {
+            widget::text::title3(ws.short_mark).into()
+        };
+
+        let icon_box = widget::container(inner)
+            .width(Length::Fixed(44.0))
+            .height(Length::Fixed(44.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |theme: &cosmic::Theme| {
+                let ct = theme.cosmic();
+                let (bg, border) = if is_active {
+                    let accent = Color::from(ct.accent_color());
+                    (alpha(accent, 0.22), accent)
+                } else {
+                    (
+                        Color::from(ct.secondary_container_color()),
+                        Color::from(ct.bg_divider()),
+                    )
+                };
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border {
+                        color: border,
+                        width: if is_active { 1.5 } else { 1.0 },
+                        radius: 12.0.into(),
+                    },
+                    ..Default::default()
+                }
+            });
+
+        let has_alert = ws.has_urgent_alert;
+        let pill_height = if is_active {
+            26.0
+        } else if has_alert {
+            10.0
+        } else {
+            0.0
+        };
+        let pill_bar = widget::container(widget::space::vertical())
+            .width(Length::Fixed(3.5))
+            .height(Length::Fixed(pill_height))
+            .style(move |theme: &cosmic::Theme| {
+                let color = if is_active {
+                    Color::from(theme.cosmic().accent_color())
+                } else {
+                    to_color(TOKENS.danger)
+                };
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(color)),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Border::default()
+                    },
+                    ..Default::default()
+                }
+            });
+
+        let ws_btn = widget::button::custom(icon_box)
+            .padding(0)
+            .class(flat_hover_button_class(12.0))
+            .on_press(Message::SelectWorkspace(idx));
+
+        let row = widget::row::with_children(vec![
+            pill_bar.into(),
+            widget::space::horizontal().width(Length::Fixed(7.0)).into(),
+            ws_btn.into(),
+            widget::space::horizontal().width(Length::Fixed(10.0)).into(),
+        ])
+        .align_y(Alignment::Center);
+
+        ws_col = ws_col.push(row);
+    }
+
+    let add_ws_btn = rail_svg_button(
+        SVG_PLUS,
+        false,
+        Message::CardActionClicked("Add or join workspace / server".into()),
+    );
+    ws_col = ws_col.push(add_ws_btn);
+
+    let nav_col = widget::column::with_children(vec![
+        rail_svg_button(
+            SVG_CHAT,
+            active_tab == RailTab::Channels,
+            Message::SelectRailTab(RailTab::Channels),
+        ),
+        rail_svg_button(
+            SVG_BELL,
+            active_tab == RailTab::Inbox,
+            Message::SelectRailTab(RailTab::Inbox),
+        ),
+        rail_svg_button(
+            SVG_PULSE,
+            active_tab == RailTab::LiveOps,
+            Message::SelectRailTab(RailTab::LiveOps),
+        ),
+    ])
+    .spacing(10)
+    .align_x(Alignment::Center);
+
+    let active_ws = workspaces
+        .get(active_idx)
+        .unwrap_or(&workspaces[0]);
+
+    let avatar_initial = active_ws
+        .display_name
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    let dot_color = presence_color(active_ws.presence);
+
+    let avatar_btn = widget::button::custom(
+        widget::container(widget::text::body(avatar_initial).size(16))
+            .width(Length::Fixed(44.0))
+            .height(Length::Fixed(44.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |theme: &cosmic::Theme| {
+                let (fg, bg, _) = tone_colors(theme, Tone::Brand);
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: Some(fg),
+                    border: Border {
+                        color: dot_color,
+                        width: 2.0,
+                        radius: 12.0.into(),
+                    },
+                    ..Default::default()
+                }
+            }),
+    )
+    .padding(0)
+    .class(flat_hover_button_class(12.0))
+    .on_press(Message::ToggleSelfProfileMenu);
+
+    let avatar_with_popup = anchored_popup(
+        avatar_btn,
+        profile_menu_open.then(|| view_self_profile_popup(active_ws)),
+        PopupPlacement::TopStart { gap: 10.0 },
+        true,
+        Some(Message::CloseSelfProfileMenu),
+    );
+
+    let settings_btn = rail_svg_button(
+        SVG_GEAR,
+        false,
+        Message::CardActionClicked(format!("Workspace settings ({})", active_ws.name)),
+    );
+
+    let rail_col = widget::column::with_children(vec![
+        ws_col.into(),
+        widget::container(h_hairline()).padding([6, 14]).into(),
+        nav_col.into(),
+        widget::space::vertical().into(),
+        settings_btn,
+        avatar_with_popup,
+    ])
+    .spacing(12)
+    .align_x(Alignment::Center)
+    .height(Length::Fill);
+
+    widget::container(rail_col)
+        .width(Length::Fixed(RAIL_WIDTH))
+        .height(Length::Fill)
+        .padding([16, 0])
+        .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn rail_svg_button<'a>(svg_bytes: &'static [u8], active: bool, on_press: Message) -> Element<'a, Message> {
+    let icon = widget::svg(widget::svg::Handle::from_memory(svg_bytes))
+        .width(Length::Fixed(22.0))
+        .height(Length::Fixed(22.0))
+        .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+            let ct = theme.cosmic();
+            let color = if active {
+                Color::from(ct.accent_color())
+            } else {
+                alpha(Color::from(ct.on_bg_color()), 0.72)
+            };
+            cosmic::iced::widget::svg::Style { color: Some(color) }
+        })));
+
+    let content = widget::container(icon)
+        .width(Length::Fixed(42.0))
+        .height(Length::Fixed(42.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |theme: &cosmic::Theme| {
+            let bg = if active {
+                alpha(Color::from(theme.cosmic().accent_color()), 0.16)
+            } else {
+                Color::TRANSPARENT
+            };
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    radius: TOKENS.radius_md.into(),
+                    ..Border::default()
+                },
+                ..Default::default()
+            }
+        });
+
+    widget::button::custom(content)
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_md))
+        .on_press(on_press)
+        .into()
+}
+
+fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message> {
+    let dot_color = presence_color(ws.presence);
+
+    let header = widget::column::with_children(vec![
+        muted_caption(&format!("WORKSPACE · {}", ws.name.to_uppercase())),
+        widget::row::with_children(vec![
+            widget::text::title4(ws.display_name).into(),
+            widget::space::horizontal().into(),
+            tone_pill(&format!("@{}", ws.handle), Tone::Brand),
+        ])
+        .align_y(Alignment::Center)
+        .into(),
+        muted_caption(ws.role_label),
+        widget::row::with_children(vec![
+            colored_caption("●", dot_color),
+            muted_caption(ws.custom_status),
+        ])
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+    ])
+    .spacing(4);
+
+    let statuses = [
+        PresenceStatus::Online,
+        PresenceStatus::OnCall,
+        PresenceStatus::Focus,
+        PresenceStatus::Dnd,
+    ];
+
+    let mut status_col = widget::column::with_capacity(statuses.len() + 1)
+        .spacing(2)
+        .push(muted_caption("PRESENCE IN THIS WORKSPACE"));
+
+    for st in statuses {
+        let selected = ws.presence == st;
+        let row = widget::row::with_children(vec![
+            colored_caption("●", presence_color(st)),
+            widget::text::body(st.label()).size(15).into(),
+            widget::space::horizontal().into(),
+            if selected {
+                tone_caption("✓", Tone::Brand)
+            } else {
+                widget::space::horizontal().width(Length::Fixed(1.0)).into()
+            },
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        status_col = status_col.push(
+            widget::button::custom(
+                widget::container(row).width(Length::Fill).padding([8, 10]),
+            )
+            .width(Length::Fill)
+            .padding(0)
+            .class(flat_hover_button_class(TOKENS.radius_sm))
+            .on_press(Message::SetPresence(st)),
+        );
+    }
+
+    let action_btn = |label: &'static str, msg: Message| -> Element<'a, Message> {
+        widget::button::custom(
+            widget::container(widget::text::body(label).size(15))
+                .width(Length::Fill)
+                .padding([8, 10]),
+        )
+        .width(Length::Fill)
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_sm))
+        .on_press(msg)
+        .into()
+    };
+
+    let col = widget::column::with_children(vec![
+        header.into(),
+        h_hairline(),
+        status_col.into(),
+        h_hairline(),
+        action_btn(
+            "Edit profile for this workspace",
+            Message::CardActionClicked(format!("Edit @{} profile in {}", ws.handle, ws.name)),
+        ),
+        action_btn(
+            "Notifications & alerts",
+            Message::CardActionClicked(format!("Notification prefs for {}", ws.name)),
+        ),
+    ])
+    .spacing(8);
+
+    popup_card(col, Length::Fixed(310.0))
+}
+
+pub fn view_sidebar<'a>(
+    state: &'a AppState,
+    workspace: &'a WorkspaceProfile,
+    center_view: &'a CenterView,
+    width: f32,
+) -> Element<'a, Message> {
+    let (dot_color, conn_label) = match &state.connection {
+        ConnectionState::Connected => (
+            presence_color(workspace.presence),
+            format!("{} · @{}", workspace.presence.label(), workspace.handle),
+        ),
+        ConnectionState::Connecting => (to_color(TOKENS.warning), "Connecting…".into()),
+        ConnectionState::Disconnected(_) => (to_color(TOKENS.danger), "Reconnecting…".into()),
+    };
+
+    let workspace_header = widget::column::with_children(vec![
+        widget::row::with_children(vec![
+            widget::text::title4(workspace.name).into(),
+            widget::space::horizontal().into(),
+            tone_pill("v0.1", Tone::Muted),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+        widget::row::with_children(vec![
+            colored_caption("●", dot_color),
+            muted_caption(&conn_label),
+        ])
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+    ])
+    .spacing(4);
+
+    let quick_jump = widget::container(
+        widget::row::with_children(vec![
+            muted_caption("Search or jump…"),
+            widget::space::horizontal().into(),
+            tone_pill("Ctrl+K", Tone::Muted),
+        ])
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([8, 12])
+    .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm));
+
+    let mut general_col = widget::column::with_capacity(state.channels.len() + 6)
+        .spacing(4)
+        .push(widget::container(muted_caption("▾  GENERAL")).padding([0, 4, 4, 4]));
+
+    let mut payments_team_col = widget::column::with_capacity(state.channels.len() + 2)
+        .spacing(4)
+        .push(widget::container(muted_caption("▾  PAYMENTS")).padding([4, 4, 4, 4]));
+
+    let all_cards = state.all_cards();
+    let active_thread_key = match center_view {
+        CenterView::Thread { entity_key, .. } => entity_key.as_deref(),
+        CenterView::Channel => None,
+    };
+
+    for ch in &state.channels {
+        let prefix = match ch.kind {
+            ChannelKind::Text => "#",
+            ChannelKind::Forum => "▤",
+            ChannelKind::Voice => "🔊",
+        };
+        let is_active = state.active_channel_id == Some(ch.id) && active_thread_key.is_none();
+        let badge = if ch.name == "ops-alerts" {
+            Some(tone_pill("3", Tone::Brand))
+        } else {
+            None
+        };
+        let row = sidebar_item_row(
+            &format!("{prefix}  {}", ch.name),
+            is_active,
+            badge,
+            Some(Message::SelectChannel(ch.id)),
+        );
+
+        let is_payments = ch.name == "payments-dev" || ch.name == "rfc-architecture";
+        if is_payments {
+            payments_team_col = payments_team_col.push(row);
+        } else {
+            general_col = general_col.push(row);
+        }
+
+        for entry in all_cards.iter().filter(|e| {
+            e.card.channel_id == ch.id
+                && matches!(
+                    e.card.status,
+                    CardStatus::Running | CardStatus::Degraded | CardStatus::Failed
+                )
+        }) {
+            let (glyph, tone) = match entry.card.status {
+                CardStatus::Failed => ("✕", Tone::Danger),
+                CardStatus::Degraded => ("▲", Tone::Warning),
+                _ => ("◉", Tone::Brand),
+            };
+            let short_label = entry
+                .card
+                .entity_key
+                .split(':')
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(":");
+            let short_label = if short_label.is_empty() {
+                entry.card.entity_key.clone()
+            } else {
+                short_label
+            };
+            let trailing = if entry.card.status == CardStatus::Failed {
+                Some(colored_caption("🔊 3", to_color(TOKENS.success)))
+            } else {
+                None
+            };
+            let is_room_active = active_thread_key == Some(entry.card.entity_key.as_str());
+            let sub = sidebar_subroom_row(
+                glyph,
+                tone,
+                &short_label,
+                is_room_active,
+                trailing,
+                Message::OpenCardRoom {
+                    channel_id: ch.id,
+                    entity_key: entry.card.entity_key.clone(),
+                    title: entry.card.title.clone(),
+                },
+            );
+            if is_payments {
+                payments_team_col = payments_team_col.push(sub);
+            } else {
+                general_col = general_col.push(sub);
+            }
+        }
+    }
+
+    let dms_col = widget::column::with_children(vec![
+        widget::container(muted_caption("DIRECT MESSAGES"))
+            .padding([0, 4, 4, 4])
+            .into(),
+        member_row("alice", true, None),
+        member_row("bob", true, None),
+        member_row("ops-agent", true, Some("BOT")),
+    ])
+    .spacing(4);
+
+    let col = widget::column::with_children(vec![
+        workspace_header.into(),
+        quick_jump.into(),
+        widget::container(h_hairline()).padding([4, 0]).into(),
+        general_col.into(),
+        payments_team_col.into(),
+        widget::container(h_hairline()).padding([4, 0]).into(),
+        dms_col.into(),
+        widget::space::vertical().into(),
+    ])
+    .spacing(14)
+    .height(Length::Fill);
+
+    widget::container(col)
+        .width(Length::Fixed(width))
+        .height(Length::Fill)
+        .padding([18, 14])
+        .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn view_right_panel<'a>(right_view: &'a RightView) -> Option<Element<'a, Message>> {
+    let content = match right_view {
+        RightView::Hidden => return None,
+        RightView::Members => view_members_panel(),
+        RightView::Profile(username) => view_profile_panel(username),
+    };
+
+    Some(
+        widget::container(content)
+            .width(Length::Fixed(300.0))
+            .height(Length::Fill)
+            .padding([16, 14])
+            .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
+                ..Default::default()
+            })
+            .into(),
+    )
+}
+
+fn close_panel_btn<'a>() -> Element<'a, Message> {
+    let icon = widget::svg(widget::svg::Handle::from_memory(SVG_CLOSE))
+        .width(Length::Fixed(14.0))
+        .height(Length::Fixed(14.0))
+        .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+            cosmic::iced::widget::svg::Style {
+                color: Some(alpha(Color::from(theme.cosmic().on_bg_color()), 0.72)),
+            }
+        })));
+
+    widget::button::custom(
+        widget::container(icon)
+            .width(Length::Fixed(28.0))
+            .height(Length::Fixed(28.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .class(flat_hover_button_class(TOKENS.radius_sm))
+    .on_press(Message::CloseRightPanel)
+    .into()
+}
+
+fn view_members_panel<'a>() -> Element<'a, Message> {
+    widget::column::with_children(vec![
+        widget::row::with_children(vec![
+            widget::text::title4("Members").into(),
+            tone_pill("5", Tone::Muted),
+            widget::space::horizontal().into(),
+            close_panel_btn(),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+        h_hairline(),
+        colored_caption("ON-CALL — 1", to_color(TOKENS.danger)),
+        member_row("alice", true, Some("@oncall")),
+        widget::space::vertical().height(Length::Fixed(6.0)).into(),
+        colored_caption("ONLINE — 2", to_color(TOKENS.success)),
+        member_row("bob", true, Some("@sre")),
+        member_row("ops-agent", true, Some("BOT")),
+        widget::space::vertical().height(Length::Fixed(6.0)).into(),
+        muted_caption("OFFLINE — 2"),
+        member_row("charlie", false, Some("@infra")),
+        member_row("dave", false, None),
+        widget::space::vertical().into(),
+        muted_caption("Click a member to view profile"),
+    ])
+    .spacing(5)
+    .height(Length::Fill)
+    .into()
+}
+
+fn view_profile_panel<'a>(username: &str) -> Element<'a, Message> {
+    let profile = MOCK_MEMBERS
+        .iter()
+        .find(|m| m.username == username)
+        .unwrap_or(&MOCK_MEMBERS[0]);
+
+    let initial = profile
+        .username
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+
+    let big_avatar = widget::container(widget::text::title2(initial))
+        .width(Length::Fixed(52.0))
+        .height(Length::Fixed(52.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|theme: &cosmic::Theme| {
+            let (fg, bg, border) = tone_colors(theme, Tone::Brand);
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Some(fg),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: TOKENS.radius_lg.into(),
+                },
+                ..Default::default()
+            }
+        });
+
+    let dot_color = if profile.online {
+        to_color(TOKENS.success)
+    } else {
+        to_color(TOKENS.text_muted)
+    };
+
+    let role_pills: Vec<Element<'a, Message>> = profile
+        .roles
+        .iter()
+        .map(|r| {
+            let tone = if *r == "@oncall" {
+                Tone::Danger
+            } else {
+                Tone::Brand
+            };
+            tone_pill(r, tone)
+        })
+        .collect();
+
+    let actions = widget::row::with_children(vec![
+        nyar_button(
+            "Message",
+            BtnKind::Primary,
+            Message::CardActionClicked(format!("Open DM with @{}", profile.username)),
+        ),
+        nyar_button(
+            if profile.is_bot { "Scopes" } else { "Call" },
+            BtnKind::Subtle,
+            Message::CardActionClicked(format!("Call @{}", profile.username)),
+        ),
+    ])
+    .spacing(8);
+
+    widget::column::with_children(vec![
+        widget::row::with_children(vec![
+            nyar_button("← Members", BtnKind::Subtle, Message::BackToMembers),
+            widget::space::horizontal().into(),
+            close_panel_btn(),
+        ])
+        .align_y(Alignment::Center)
+        .into(),
+        h_hairline(),
+        widget::row::with_children(vec![
+            big_avatar.into(),
+            widget::column::with_children(vec![
+                widget::text::title4(profile.full_name).into(),
+                muted_caption(&format!("@{}", profile.username)),
+            ])
+            .spacing(2)
+            .into(),
+        ])
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into(),
+        widget::text::body(profile.title).into(),
+        widget::row::with_children(role_pills).spacing(6).into(),
+        h_hairline(),
+        widget::column::with_children(vec![
+            muted_caption("STATUS"),
+            widget::row::with_children(vec![
+                colored_caption("●", dot_color),
+                widget::text::body(profile.status_text).into(),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+        ])
+        .spacing(4)
+        .into(),
+        widget::column::with_children(vec![
+            muted_caption("LOCAL TIME"),
+            widget::text::body(profile.timezone).into(),
+        ])
+        .spacing(4)
+        .into(),
+        widget::space::vertical().into(),
+        actions.into(),
+    ])
+    .spacing(10)
+    .height(Length::Fill)
+    .into()
+}
+
+fn sidebar_item_row<'a>(
+    label: &str,
+    active: bool,
+    trailing: Option<Element<'a, Message>>,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let mut row = widget::row::with_capacity(3)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(widget::text::body(label.to_string()).size(15))
+        .push(widget::space::horizontal());
+
+    if let Some(badge) = trailing {
+        row = row.push(badge);
+    }
+
+    let content = widget::container(row)
+        .width(Length::Fill)
+        .padding([7, 12])
+        .style(move |theme: &cosmic::Theme| {
+            let ct = theme.cosmic();
+            let bg = if active {
+                alpha(Color::from(ct.accent_color()), 0.16)
+            } else {
+                Color::TRANSPARENT
+            };
+            let text_color = if active {
+                Color::from(ct.on_bg_color())
+            } else {
+                alpha(Color::from(ct.on_bg_color()), 0.78)
+            };
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Some(text_color),
+                border: Border {
+                    radius: TOKENS.radius_sm.into(),
+                    ..Border::default()
+                },
+                ..Default::default()
+            }
+        });
+
+    let mut btn = widget::button::custom(content)
+        .width(Length::Fill)
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_sm));
+
+    if let Some(msg) = on_press {
+        btn = btn.on_press(msg);
+    }
+    btn.into()
+}
+
+fn sidebar_subroom_row<'a>(
+    glyph: &str,
+    glyph_tone: Tone,
+    label: &str,
+    active: bool,
+    trailing: Option<Element<'a, Message>>,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let mut row = widget::row::with_capacity(5)
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(muted_caption("↳"))
+        .push(tone_caption(glyph, glyph_tone))
+        .push(widget::text::body(label.to_string()).size(14))
+        .push(widget::space::horizontal());
+
+    if let Some(badge) = trailing {
+        row = row.push(badge);
+    }
+
+    let content = widget::container(row)
+        .width(Length::Fill)
+        .padding([5, 10, 5, 22])
+        .style(move |theme: &cosmic::Theme| {
+            let ct = theme.cosmic();
+            let bg = if active {
+                alpha(Color::from(ct.accent_color()), 0.16)
+            } else {
+                Color::TRANSPARENT
+            };
+            let text_color = if active {
+                Color::from(ct.on_bg_color())
+            } else {
+                alpha(Color::from(ct.on_bg_color()), 0.72)
+            };
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Some(text_color),
+                border: Border {
+                    radius: TOKENS.radius_sm.into(),
+                    ..Border::default()
+                },
+                ..Default::default()
+            }
+        });
+
+    widget::button::custom(content)
+        .width(Length::Fill)
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_sm))
+        .on_press(on_press)
+        .into()
+}
+
+fn member_row<'a>(name: &str, online: bool, tag: Option<&str>) -> Element<'a, Message> {
+    let dot_color = if online {
+        to_color(TOKENS.success)
+    } else {
+        to_color(TOKENS.text_muted)
+    };
+    let mut row = widget::row::with_capacity(4)
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(colored_caption("●", dot_color))
+        .push(widget::text::body(name.to_string()).size(15))
+        .push(widget::space::horizontal());
+
+    if let Some(t) = tag {
+        let tone = if t == "@oncall" {
+            Tone::Danger
+        } else {
+            Tone::Brand
+        };
+        row = row.push(tone_pill(t, tone));
+    }
+
+    let content = widget::container(row)
+        .width(Length::Fill)
+        .padding([7, 10])
+        .style(move |theme: &cosmic::Theme| {
+            let on = Color::from(theme.cosmic().on_bg_color());
+            cosmic::iced::widget::container::Style {
+                text_color: Some(if online { on } else { alpha(on, 0.50) }),
+                ..Default::default()
+            }
+        });
+
+    widget::button::custom(content)
+        .width(Length::Fill)
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_sm))
+        .on_press(Message::OpenProfile(name.to_string()))
+        .into()
+}

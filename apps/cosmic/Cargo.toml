@@ -1,0 +1,20 @@
+[package]
+name = "nyar-cosmic"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
+libcosmic = { git = "https://github.com/pop-os/libcosmic", features = [
+  "wgpu",
+  "xdg-portal",
+] }
+nyar-client = { path = "../../crates/nyar-client" }
+nyar-core = { path = "../../crates/nyar-core" }
+nyar-protocol = { path = "../../crates/nyar-protocol" }
+nyar-ui-core = { path = "../../crates/nyar-ui-core" }
+png = "0.17"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

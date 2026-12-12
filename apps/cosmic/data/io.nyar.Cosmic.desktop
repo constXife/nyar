@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=nyar
+Comment=Lightweight ops & team communication hub
+Exec=nyar-cosmic
+Icon=io.nyar.Cosmic
+Terminal=false
+Type=Application
+Categories=Network;InstantMessaging;Development;
+StartupWMClass=io.nyar.Cosmic

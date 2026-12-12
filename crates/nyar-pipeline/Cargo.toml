@@ -1,0 +1,15 @@
+[package]
+name = "nyar-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+nyar-core.workspace = true
+nyar-db.workspace = true
+nyar-protocol.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

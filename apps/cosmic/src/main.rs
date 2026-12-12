@@ -1,0 +1,891 @@
+//! Native COSMIC desktop client for nyar.
+//!
+//! Thin application shell: owns the window, `NyarClient`, `AppState` and
+//! message routing. All reusable UI primitives live under `widgets/`, and all
+//! popups/menus are widget-anchored via `cosmic::widget::popover` (no manual
+//! window coordinate math).
+
+mod message;
+mod widgets;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use cosmic::app::{Core, Settings, Task};
+use cosmic::iced::core::layout::Limits;
+use cosmic::iced::widget::text_editor;
+use cosmic::iced::{Alignment, Background, Color, Length, Size, stream, window};
+use cosmic::widget;
+use cosmic::{Element, executor};
+use futures_util::SinkExt;
+use nyar_client::{GatewayUpdate, NyarClient};
+use nyar_core::EntityId;
+use nyar_protocol::SendMessageRequest;
+use nyar_ui_core::{AppState, ConnectionState, Tone};
+
+use crate::message::{
+    CenterView, ComposerPopover, Flags, MenuAnchor, Message, RailTab, RightView, WorkspaceProfile,
+    default_workspaces,
+};
+use crate::widgets::composer::{active_mention_query, view_composer};
+use crate::widgets::live_card::{view_compact_card_chip, view_full_live_card};
+use crate::widgets::message::view_message_row;
+use crate::widgets::panels::{view_right_panel, view_sidebar, view_workspace_rail};
+use crate::widgets::resize::{
+    SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebar_resize_handle,
+};
+use crate::widgets::{
+    BtnKind, SVG_SEND, SVG_USERS, TOKENS, alpha, colored_caption, elevated_box,
+    flat_hover_button_class, h_hairline, muted_caption, nyar_button, nyar_icon_button, to_color,
+    tone_caption, tone_pill, v_hairline,
+};
+
+const WINDOW_SIZE: Size = Size::new(1280.0, 760.0);
+const WINDOW_MIN: Size = Size::new(960.0, 600.0);
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let settings = Settings::default().size(WINDOW_SIZE).size_limits(
+        Limits::NONE
+            .min_width(WINDOW_MIN.width)
+            .min_height(WINDOW_MIN.height),
+    );
+
+    let server_url =
+        std::env::var("NYAR_SERVER").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let username = std::env::var("NYAR_USER")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "alice".into());
+    let screenshot_path = std::env::var("NYAR_SCREENSHOT").ok().map(PathBuf::from);
+    let initial_thread_key = std::env::var("NYAR_THREAD_KEY").ok();
+    let initial_profile = std::env::var("NYAR_PROFILE").ok();
+    let initial_draft = std::env::var("NYAR_DRAFT").unwrap_or_default();
+    let open_demo_context_menu = std::env::var("NYAR_CONTEXT_MENU").as_deref() == Ok("1");
+    let open_demo_profile_menu = std::env::var("NYAR_PROFILE_MENU").as_deref() == Ok("1");
+
+    cosmic::app::run::<App>(
+        settings,
+        Flags {
+            server_url,
+            username,
+            screenshot_path,
+            initial_thread_key,
+            initial_profile,
+            initial_draft,
+            open_demo_context_menu,
+            open_demo_profile_menu,
+        },
+    )?;
+    Ok(())
+}
+
+struct App {
+    core: Core,
+    client: NyarClient,
+    state: AppState,
+    center_view: CenterView,
+    right_view: RightView,
+    workspaces: Vec<WorkspaceProfile>,
+    active_workspace_idx: usize,
+    active_rail_tab: RailTab,
+    self_profile_menu_open: bool,
+    sidebar_width: f32,
+    in_voice: bool,
+    draft_content: text_editor::Content,
+    composer_popover: ComposerPopover,
+    attachments: Vec<String>,
+    hovered_message_id: Option<EntityId>,
+    context_menu: Option<(EntityId, MenuAnchor)>,
+    reactions_by_message: HashMap<EntityId, Vec<(String, u32)>>,
+    open_demo_context_menu: bool,
+    thread_draft: String,
+    toast: Option<String>,
+    last_error: Option<String>,
+    screenshot_path: Option<PathBuf>,
+    screenshot_requested: bool,
+}
+
+impl cosmic::Application for App {
+    type Executor = executor::Default;
+    type Flags = Flags;
+    type Message = Message;
+
+    const APP_ID: &'static str = "io.nyar.Cosmic";
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn init(core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
+        let client = NyarClient::new(&flags.server_url);
+        let state = AppState::new(&flags.server_url, &flags.username);
+
+        let center_view = match flags.initial_thread_key {
+            Some(key) => CenterView::Thread {
+                title: key.clone(),
+                entity_key: Some(key),
+            },
+            None => CenterView::Channel,
+        };
+        let right_view = match flags.initial_profile {
+            Some(user) => RightView::Profile(user),
+            None => RightView::Hidden,
+        };
+
+        let bootstrap_client = client.clone();
+        let bootstrap_task = Task::perform(
+            async move {
+                let channels = bootstrap_client
+                    .list_channels()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let cards = bootstrap_client
+                    .list_cards()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((channels, cards))
+            },
+            |res| match res {
+                Ok((channels, cards)) => cosmic::Action::App(Message::Bootstrapped {
+                    channels,
+                    cards,
+                }),
+                Err(err) => cosmic::Action::App(Message::Error(err)),
+            },
+        );
+
+        let gw_client = client.clone();
+        let gateway_task = Task::stream(stream::channel(32, async move |mut output| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+            tokio::spawn(async move {
+                gw_client.run_gateway_loop(tx).await;
+            });
+            while let Some(update) = rx.recv().await {
+                if output
+                    .send(cosmic::Action::App(Message::Gateway(update)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+
+        (
+            Self {
+                core,
+                client,
+                state,
+                center_view,
+                right_view,
+                workspaces: default_workspaces(),
+                active_workspace_idx: 0,
+                active_rail_tab: RailTab::Channels,
+                self_profile_menu_open: flags.open_demo_profile_menu,
+                sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+                in_voice: false,
+                draft_content: text_editor::Content::with_text(&flags.initial_draft),
+                composer_popover: ComposerPopover::None,
+                attachments: Vec::new(),
+                hovered_message_id: None,
+                context_menu: None,
+                reactions_by_message: HashMap::new(),
+                open_demo_context_menu: flags.open_demo_context_menu,
+                thread_draft: String::new(),
+                toast: None,
+                last_error: None,
+                screenshot_path: flags.screenshot_path,
+                screenshot_requested: false,
+            },
+            Task::batch([bootstrap_task, gateway_task]),
+        )
+    }
+
+    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
+        match message {
+            Message::Bootstrapped { channels, cards } => {
+                self.last_error = None;
+                self.state.set_channels(channels);
+                self.state.set_cards(cards);
+                if let Some(channel_id) = self.state.active_channel_id {
+                    return self.fetch_messages_task(channel_id);
+                }
+            }
+            Message::MessagesLoaded {
+                channel_id,
+                messages,
+            } => {
+                if let Some(first) = messages.first() {
+                    self.reactions_by_message
+                        .entry(first.id)
+                        .or_insert_with(|| vec![("👀".into(), 2), ("🚀".into(), 1)]);
+                    if self.open_demo_context_menu {
+                        self.context_menu = Some((first.id, MenuAnchor::Button));
+                        self.hovered_message_id = Some(first.id);
+                    }
+                }
+                self.state.set_messages(channel_id, messages);
+                if self.screenshot_path.is_some() && !self.screenshot_requested {
+                    self.screenshot_requested = true;
+                    return Task::perform(
+                        async {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        },
+                        |()| cosmic::Action::App(Message::CaptureScreenshot),
+                    );
+                }
+            }
+            Message::SelectChannel(channel_id) => {
+                self.state.select_channel(channel_id);
+                self.center_view = CenterView::Channel;
+                self.context_menu = None;
+                self.toast = None;
+                return self.fetch_messages_task(channel_id);
+            }
+            Message::OpenCardRoom {
+                channel_id,
+                entity_key,
+                title,
+            } => {
+                self.state.select_channel(channel_id);
+                self.center_view = CenterView::Thread {
+                    title,
+                    entity_key: Some(entity_key),
+                };
+                self.context_menu = None;
+                self.toast = None;
+                return self.fetch_messages_task(channel_id);
+            }
+            Message::OpenMessageThread(title) => {
+                self.context_menu = None;
+                self.center_view = CenterView::Thread {
+                    title,
+                    entity_key: None,
+                };
+            }
+            Message::BackToChannel => {
+                self.center_view = CenterView::Channel;
+            }
+            Message::OpenProfile(username) => {
+                self.right_view = RightView::Profile(username);
+            }
+            Message::BackToMembers => {
+                self.right_view = RightView::Members;
+            }
+            Message::ToggleMembersPanel => {
+                self.right_view = match self.right_view {
+                    RightView::Members => RightView::Hidden,
+                    _ => RightView::Members,
+                };
+            }
+            Message::CloseRightPanel => {
+                self.right_view = RightView::Hidden;
+            }
+            Message::SelectWorkspace(idx) => {
+                if idx < self.workspaces.len() {
+                    self.active_workspace_idx = idx;
+                    self.self_profile_menu_open = false;
+                    self.context_menu = None;
+                    let ws_name = self.workspaces[idx].name;
+                    let handle = self.workspaces[idx].handle;
+                    self.toast = Some(format!("Switched to {ws_name} as @{handle} (mockup)"));
+                }
+            }
+            Message::SelectRailTab(tab) => {
+                self.active_rail_tab = tab;
+                self.self_profile_menu_open = false;
+                if tab != RailTab::Channels {
+                    let name = match tab {
+                        RailTab::Channels => "Channels",
+                        RailTab::Inbox => "Inbox & Alerts",
+                        RailTab::LiveOps => "Live Ops",
+                    };
+                    self.toast = Some(format!("{name} view (mockup)"));
+                } else {
+                    self.toast = None;
+                }
+            }
+            Message::ToggleSelfProfileMenu => {
+                self.self_profile_menu_open = !self.self_profile_menu_open;
+                if self.self_profile_menu_open {
+                    self.context_menu = None;
+                    self.composer_popover = ComposerPopover::None;
+                }
+            }
+            Message::CloseSelfProfileMenu => {
+                self.self_profile_menu_open = false;
+            }
+            Message::SetPresence(status) => {
+                if let Some(ws) = self.workspaces.get_mut(self.active_workspace_idx) {
+                    ws.presence = status;
+                    self.toast = Some(format!(
+                        "Presence in {} set to {}",
+                        ws.name,
+                        status.label()
+                    ));
+                }
+                self.self_profile_menu_open = false;
+            }
+            Message::ResizeSidebar(width) => {
+                self.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+            }
+            Message::ToggleVoice => {
+                self.in_voice = !self.in_voice;
+                self.toast = Some(if self.in_voice {
+                    "Joined drop-in voice (mockup)".into()
+                } else {
+                    "Left drop-in voice".into()
+                });
+            }
+            Message::DraftAction(action) => {
+                self.draft_content.perform(action);
+                let text = self.draft_text();
+                if text.starts_with('/') || active_mention_query(&text).is_some() {
+                    self.composer_popover = ComposerPopover::None;
+                }
+            }
+            Message::ThreadDraftChanged(value) => {
+                self.thread_draft = value;
+            }
+            Message::HoverMessage(id) => {
+                self.hovered_message_id = id;
+            }
+            Message::OpenMessageMenu { id, anchor } => {
+                self.composer_popover = ComposerPopover::None;
+                self.context_menu = match (self.context_menu, anchor) {
+                    (Some((cur, MenuAnchor::Button)), MenuAnchor::Button) if cur == id => None,
+                    _ => Some((id, anchor)),
+                };
+            }
+            Message::CloseMessageMenu => {
+                self.context_menu = None;
+            }
+            Message::AddReaction { message_id, emoji } => {
+                let list = self.reactions_by_message.entry(message_id).or_default();
+                if let Some((_, count)) = list.iter_mut().find(|(e, _)| *e == emoji) {
+                    *count += 1;
+                } else {
+                    list.push((emoji, 1));
+                }
+                self.context_menu = None;
+            }
+            Message::InsertDraftSnippet(snippet) => {
+                self.composer_popover = ComposerPopover::None;
+                let mut text = self.draft_text();
+                if snippet.starts_with('/') {
+                    text = format!("{snippet} ");
+                } else if snippet.starts_with('@')
+                    && let Some(query) = active_mention_query(&text)
+                {
+                    let strip_len = query.len() + 1;
+                    text.truncate(text.len().saturating_sub(strip_len));
+                    text.push_str(&snippet);
+                    text.push(' ');
+                } else {
+                    if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
+                        text.push(' ');
+                    }
+                    text.push_str(&snippet);
+                }
+                self.draft_content = text_editor::Content::with_text(&text);
+            }
+            Message::ToggleComposerPopover(kind) => {
+                self.composer_popover = if self.composer_popover == kind {
+                    ComposerPopover::None
+                } else {
+                    kind
+                };
+            }
+            Message::CloseComposerPopover => {
+                self.composer_popover = ComposerPopover::None;
+            }
+            Message::AttachDemoFile(name) => {
+                self.composer_popover = ComposerPopover::None;
+                self.attachments.push(name);
+            }
+            Message::RemoveAttachment(idx) => {
+                if idx < self.attachments.len() {
+                    self.attachments.remove(idx);
+                }
+            }
+            Message::CardActionClicked(label) => {
+                self.context_menu = None;
+                self.toast = Some(format!("Action triggered: {label} (mockup)"));
+            }
+            Message::SendMessage => {
+                let body = self.draft_text().trim().to_string();
+                let Some(channel_id) = self.state.active_channel_id else {
+                    return Task::none();
+                };
+                if body.is_empty() {
+                    return Task::none();
+                }
+                self.draft_content = text_editor::Content::new();
+                self.attachments.clear();
+
+                let client = self.client.clone();
+                let author = self.state.username.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .send_message(
+                                channel_id,
+                                SendMessageRequest {
+                                    author,
+                                    body,
+                                    thread_id: None,
+                                },
+                            )
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
+                    |res| cosmic::Action::App(Message::SendFinished(res)),
+                );
+            }
+            Message::SendFinished(Err(err)) | Message::Error(err) => {
+                self.last_error = Some(err);
+            }
+            Message::SendFinished(Ok(())) => {
+                self.last_error = None;
+            }
+            Message::Gateway(update) => match update {
+                GatewayUpdate::Connected { .. } => {
+                    self.state.connection = ConnectionState::Connected;
+                    self.last_error = None;
+                }
+                GatewayUpdate::Disconnected(reason) => {
+                    self.state.connection = ConnectionState::Disconnected(reason);
+                }
+                GatewayUpdate::Event(event) => {
+                    self.state.apply_gateway_event(event);
+                }
+            },
+            Message::CaptureScreenshot => {
+                if let Some(id) = self.core.main_window_id() {
+                    return window::screenshot(id)
+                        .map(|shot| cosmic::Action::App(Message::ScreenshotCaptured(shot)));
+                }
+            }
+            Message::ScreenshotCaptured(shot) => {
+                if let Some(path) = &self.screenshot_path
+                    && let Err(err) = save_screenshot_png(path, &shot)
+                {
+                    eprintln!("failed to save screenshot: {err}");
+                }
+                return cosmic::iced::exit();
+            }
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Self::Message> {
+        let active_ws = self
+            .workspaces
+            .get(self.active_workspace_idx)
+            .unwrap_or(&self.workspaces[0]);
+        let rail = view_workspace_rail(
+            &self.workspaces,
+            self.active_workspace_idx,
+            self.active_rail_tab,
+            self.self_profile_menu_open,
+        );
+        let sidebar = view_sidebar(&self.state, active_ws, &self.center_view, self.sidebar_width);
+        let resize_handle = sidebar_resize_handle(self.sidebar_width, Message::ResizeSidebar);
+        let center = self.view_center();
+
+        let mut panes = vec![rail, v_hairline(), sidebar, resize_handle, center];
+        if let Some(right) = view_right_panel(&self.right_view) {
+            panes.push(v_hairline());
+            panes.push(right);
+        }
+
+        widget::column::with_children(vec![
+            h_hairline(),
+            widget::row::with_children(panes)
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into(),
+        ])
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into()
+    }
+}
+
+impl App {
+    fn draft_text(&self) -> String {
+        let mut s = self.draft_content.text();
+        if s.ends_with('\n') {
+            s.pop();
+        }
+        s
+    }
+
+    fn fetch_messages_task(&self, channel_id: EntityId) -> Task<Message> {
+        let client = self.client.clone();
+        Task::perform(
+            async move {
+                client
+                    .list_messages(channel_id, 100)
+                    .await
+                    .map(|messages| (channel_id, messages))
+                    .map_err(|e| e.to_string())
+            },
+            |res| match res {
+                Ok((channel_id, messages)) => cosmic::Action::App(Message::MessagesLoaded {
+                    channel_id,
+                    messages,
+                }),
+                Err(err) => cosmic::Action::App(Message::Error(err)),
+            },
+        )
+    }
+
+    fn view_center(&self) -> Element<'_, Message> {
+        let inner = match &self.center_view {
+            CenterView::Channel => self.view_channel_center(),
+            CenterView::Thread { title, entity_key } => {
+                self.view_thread_center(title, entity_key.as_deref())
+            }
+        };
+
+        widget::container(inner)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([18, 0])
+            .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(Color::from(
+                    theme.cosmic().primary_container_color(),
+                ))),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_channel_center(&self) -> Element<'_, Message> {
+        let ch_name = self
+            .state
+            .active_channel()
+            .map(|c| c.name.as_str())
+            .unwrap_or("general");
+
+        let voice_btn = nyar_button(
+            if self.in_voice {
+                "🔊 In Voice (1)"
+            } else {
+                "🔊 Voice"
+            },
+            if self.in_voice {
+                BtnKind::Primary
+            } else {
+                BtnKind::Subtle
+            },
+            Message::ToggleVoice,
+        );
+
+        let members_active = self.right_view == RightView::Members;
+        let members_icon = widget::svg(widget::svg::Handle::from_memory(SVG_USERS))
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(18.0))
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+                let ct = theme.cosmic();
+                let color = if members_active {
+                    Color::from(ct.accent_color())
+                } else {
+                    alpha(Color::from(ct.on_bg_color()), 0.80)
+                };
+                cosmic::iced::widget::svg::Style { color: Some(color) }
+            })));
+        let members_btn = widget::button::custom(
+            widget::container(
+                widget::row::with_children(vec![
+                    members_icon.into(),
+                    widget::text::body("5").size(14).into(),
+                ])
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .style(move |theme: &cosmic::Theme| {
+                let ct = theme.cosmic();
+                if members_active {
+                    let accent = Color::from(ct.accent_color());
+                    cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(alpha(accent, 0.16))),
+                        text_color: Some(accent),
+                        border: cosmic::iced::Border {
+                            color: alpha(accent, 0.42),
+                            width: 1.0,
+                            radius: TOKENS.radius_sm.into(),
+                        },
+                        ..Default::default()
+                    }
+                } else {
+                    elevated_box(theme, TOKENS.radius_sm)
+                }
+            }),
+        )
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_sm))
+        .on_press(Message::ToggleMembersPanel);
+
+        let header = widget::container(
+            widget::row::with_children(vec![
+                widget::column::with_children(vec![
+                    widget::text::title3(format!("# {ch_name}")).into(),
+                    muted_caption("Team updates, deploys & live incidents"),
+                ])
+                .spacing(2)
+                .into(),
+                widget::space::horizontal().into(),
+                voice_btn,
+                members_btn.into(),
+            ])
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([0, 22]);
+
+        let mut col = widget::column::with_capacity(7)
+            .spacing(16)
+            .push(header)
+            .push(h_hairline());
+
+        let cards = self.state.active_cards();
+        if !cards.is_empty() {
+            let mut strip = widget::row::with_capacity(cards.len()).spacing(12);
+            for entry in &cards {
+                strip = strip.push(view_compact_card_chip(entry));
+            }
+            col = col.push(
+                widget::container(strip)
+                    .width(Length::Fill)
+                    .padding([2, 22]),
+            );
+        }
+
+        if let Some(err) = &self.last_error {
+            col = col.push(
+                widget::container(colored_caption(
+                    &format!("Error: {err}"),
+                    to_color(TOKENS.danger),
+                ))
+                .padding([0, 18]),
+            );
+        } else if let Some(toast) = &self.toast {
+            col = col.push(widget::container(tone_caption(toast, Tone::Brand)).padding([0, 18]));
+        }
+
+        let mut msg_col = widget::column::with_capacity(self.state.active_messages().len() + 2)
+            .spacing(6)
+            .width(Length::Fill);
+
+        if self.state.active_messages().is_empty() {
+            msg_col = msg_col.push(
+                widget::container(muted_caption("No messages yet. Say hi!")).padding([10, 18]),
+            );
+        } else {
+            for (idx, msg) in self.state.active_messages().iter().enumerate() {
+                let is_hovered = self.hovered_message_id == Some(msg.id);
+                let menu_anchor = self
+                    .context_menu
+                    .and_then(|(id, anchor)| (id == msg.id).then_some(anchor));
+                let reactions = self
+                    .reactions_by_message
+                    .get(&msg.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                msg_col = msg_col.push(view_message_row(
+                    msg,
+                    idx == 0,
+                    is_hovered,
+                    menu_anchor,
+                    reactions,
+                ));
+            }
+        }
+
+        let draft_text = self.draft_text();
+        let composer = widget::container(view_composer(
+            ch_name,
+            &self.draft_content,
+            &draft_text,
+            &self.attachments,
+            self.composer_popover,
+        ))
+        .width(Length::Fill)
+        .padding([4, 22, 0, 22]);
+
+        col.push(widget::scrollable(msg_col).height(Length::Fill))
+            .push(composer)
+            .into()
+    }
+
+    fn view_thread_center(&self, title: &str, entity_key: Option<&str>) -> Element<'_, Message> {
+        let ch_name = self
+            .state
+            .active_channel()
+            .map(|c| c.name.as_str())
+            .unwrap_or("general");
+
+        let header = widget::row::with_children(vec![
+            nyar_button(
+                &format!("← #{ch_name}"),
+                BtnKind::Subtle,
+                Message::BackToChannel,
+            ),
+            widget::column::with_children(vec![
+                widget::text::title4(title.to_string()).into(),
+                muted_caption(entity_key.unwrap_or("Thread discussion")),
+            ])
+            .spacing(2)
+            .into(),
+            widget::space::horizontal().into(),
+            nyar_button(
+                if self.in_voice {
+                    "🔊 In Voice"
+                } else {
+                    "🔊 Join Voice (3)"
+                },
+                if self.in_voice {
+                    BtnKind::Primary
+                } else {
+                    BtnKind::Subtle
+                },
+                Message::ToggleVoice,
+            ),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let mut col = widget::column::with_capacity(6)
+            .spacing(12)
+            .push(header)
+            .push(h_hairline());
+
+        if let Some(key) = entity_key
+            && let Some(entry) = self
+                .state
+                .active_cards()
+                .into_iter()
+                .find(|c| c.card.entity_key == key)
+        {
+            col = col.push(view_full_live_card(entry));
+        }
+
+        if let Some(toast) = &self.toast {
+            col = col.push(tone_caption(toast, Tone::Brand));
+        }
+
+        let bot_steps = widget::container(
+            widget::column::with_children(vec![
+                widget::row::with_children(vec![
+                    widget::button::link("ops-agent")
+                        .on_press(Message::OpenProfile("ops-agent".into()))
+                        .into(),
+                    tone_pill("LLM Triage", Tone::Brand),
+                    muted_caption("14:10"),
+                ])
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                colored_caption(
+                    "✓ Checked Grafana (5xx +4.2% in eu-west)",
+                    to_color(TOKENS.success),
+                ),
+                colored_caption(
+                    "✓ Correlated with deploy:payments:v1.42 (4m ago)",
+                    to_color(TOKENS.success),
+                ),
+                widget::text::body(
+                    "Likely caused by timeout regression in checkout-worker. Recommend rolling back canary.",
+                )
+                .into(),
+                widget::row::with_children(vec![
+                    nyar_button(
+                        "Approve Rollback",
+                        BtnKind::Danger,
+                        Message::CardActionClicked("Approve Rollback".into()),
+                    ),
+                    nyar_button(
+                        "Mark Noise",
+                        BtnKind::Subtle,
+                        Message::CardActionClicked("Mark Noise".into()),
+                    ),
+                ])
+                .spacing(8)
+                .into(),
+            ])
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding(12)
+        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md));
+
+        let alice_reply = widget::column::with_children(vec![
+            widget::row::with_children(vec![
+                widget::button::link("alice")
+                    .on_press(Message::OpenProfile("alice".into()))
+                    .into(),
+                muted_caption("14:11"),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+            widget::text::body("Checking traces now, holding canary at 50% until we verify.")
+                .into(),
+        ])
+        .spacing(2);
+
+        let reply_composer = widget::row::with_children(vec![
+            widget::text_input("Reply in thread…", &self.thread_draft)
+                .on_input(Message::ThreadDraftChanged)
+                .width(Length::Fill)
+                .into(),
+            nyar_icon_button(
+                SVG_SEND,
+                BtnKind::Primary,
+                Message::CardActionClicked("Thread Reply".into()),
+            ),
+        ])
+        .spacing(8);
+
+        widget::container(
+            col.push(
+                widget::scrollable(
+                    widget::column::with_children(vec![bot_steps.into(), alice_reply.into()])
+                        .spacing(12),
+                )
+                .height(Length::Fill),
+            )
+            .push(reply_composer),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding([0, 18])
+        .into()
+    }
+}
+
+fn save_screenshot_png(
+    path: &std::path::Path,
+    shot: &window::Screenshot,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(path)?;
+    let w = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, shot.size.width, shot.size.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&shot.rgba)?;
+    Ok(())
+}
