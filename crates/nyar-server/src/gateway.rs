@@ -18,6 +18,7 @@ fn event_channel_id(event: &GatewayEvent) -> Option<EntityId> {
         GatewayEvent::MessageCreated { message } => Some(message.channel_id),
         GatewayEvent::CardUpserted { card, .. } => Some(card.channel_id),
         GatewayEvent::CardActionExecuted { callback } => Some(callback.channel_id),
+        GatewayEvent::ReactionToggled { channel_id, .. } => Some(*channel_id),
     }
 }
 

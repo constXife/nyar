@@ -12,7 +12,7 @@ use sqlx::{Row, SqlitePool};
 
 use crate::traits::{
     AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, RbacStore,
-    SearchStore, SessionRecord, WorkspaceStore,
+    ReactionRecord, SearchStore, SessionRecord, WorkspaceStore,
 };
 
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
@@ -453,6 +453,77 @@ impl ChatStore for SqliteStore {
         .map_err(map_sqlx)?;
 
         rows.iter().map(decode_message_row).collect()
+    }
+
+    async fn toggle_reaction(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+        actor_key: &str,
+        emoji: &str,
+    ) -> Result<bool, DbError> {
+        let deleted = sqlx::query(
+            "DELETE FROM message_reactions
+             WHERE workspace_id = ?1 AND channel_id = ?2 AND message_id = ?3
+               AND actor_key = ?4 AND emoji = ?5",
+        )
+        .bind(workspace_id.to_string())
+        .bind(channel_id.to_string())
+        .bind(message_id.to_string())
+        .bind(actor_key)
+        .bind(emoji)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+
+        if deleted > 0 {
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "INSERT INTO message_reactions (workspace_id, channel_id, message_id, actor_key, emoji, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(workspace_id.to_string())
+        .bind(channel_id.to_string())
+        .bind(message_id.to_string())
+        .bind(actor_key)
+        .bind(emoji)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(true)
+    }
+
+    async fn list_channel_reactions(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<Vec<ReactionRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT message_id, actor_key, emoji
+             FROM message_reactions
+             WHERE workspace_id = ?1 AND channel_id = ?2
+             ORDER BY created_at ASC",
+        )
+        .bind(workspace_id.to_string())
+        .bind(channel_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.into_iter()
+            .map(|r| {
+                Ok(ReactionRecord {
+                    message_id: parse_id(&r.try_get::<String, _>("message_id").map_err(map_sqlx)?)?,
+                    actor_key: r.try_get("actor_key").map_err(map_sqlx)?,
+                    emoji: r.try_get("emoji").map_err(map_sqlx)?,
+                })
+            })
+            .collect()
     }
 }
 

@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 
 use crate::traits::{
     AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, RbacStore,
-    SearchStore, SessionRecord, WorkspaceStore,
+    ReactionRecord, SearchStore, SessionRecord, WorkspaceStore,
 };
 
 type MessageMap = HashMap<(EntityId, EntityId), Vec<Message>>;
@@ -20,6 +20,7 @@ type CursorMap = HashMap<(EntityId, EntityId, EntityId), ReadCursor>;
 type IdentityMap = HashMap<(String, String, String), EntityId>;
 type MemberRoleMap = HashMap<(EntityId, EntityId), HashSet<EntityId>>;
 type OverrideMap = HashMap<(EntityId, EntityId), ChannelOverride>;
+type ReactionMap = HashMap<(EntityId, EntityId), Vec<ReactionRecord>>;
 
 /// Lightweight in-memory store for unit tests and local UX demo (`NYAR_DEMO=1`).
 #[derive(Debug, Clone)]
@@ -39,6 +40,7 @@ pub struct InMemoryStore {
     members: Arc<RwLock<HashSet<(EntityId, EntityId)>>>,
     member_roles: Arc<RwLock<MemberRoleMap>>,
     channel_overrides: Arc<RwLock<OverrideMap>>,
+    reactions: Arc<RwLock<ReactionMap>>,
 }
 
 impl Default for InMemoryStore {
@@ -75,6 +77,7 @@ impl Default for InMemoryStore {
             members: Arc::new(RwLock::new(HashSet::new())),
             member_roles: Arc::new(RwLock::new(HashMap::new())),
             channel_overrides: Arc::new(RwLock::new(HashMap::new())),
+            reactions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -322,6 +325,7 @@ impl InMemoryStore {
             members: Arc::new(RwLock::new(HashSet::new())),
             member_roles: Arc::new(RwLock::new(HashMap::new())),
             channel_overrides: Arc::new(RwLock::new(HashMap::new())),
+            reactions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -485,6 +489,44 @@ impl ChatStore for InMemoryStore {
             .unwrap_or_default();
         let start = msgs.len().saturating_sub(limit);
         Ok(msgs[start..].to_vec())
+    }
+
+    async fn toggle_reaction(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+        actor_key: &str,
+        emoji: &str,
+    ) -> Result<bool, DbError> {
+        let mut guard = self.reactions.write().await;
+        let bucket = guard.entry((workspace_id, channel_id)).or_default();
+        if let Some(pos) = bucket.iter().position(|r| {
+            r.message_id == message_id && r.actor_key == actor_key && r.emoji == emoji
+        }) {
+            bucket.remove(pos);
+            return Ok(false);
+        }
+        bucket.push(ReactionRecord {
+            message_id,
+            actor_key: actor_key.to_string(),
+            emoji: emoji.to_string(),
+        });
+        Ok(true)
+    }
+
+    async fn list_channel_reactions(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<Vec<ReactionRecord>, DbError> {
+        Ok(self
+            .reactions
+            .read()
+            .await
+            .get(&(workspace_id, channel_id))
+            .cloned()
+            .unwrap_or_default())
     }
 }
 

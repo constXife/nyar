@@ -24,6 +24,14 @@ pub trait WorkspaceStore: Send + Sync {
     async fn get_workspace_by_slug(&self, slug: &str) -> Result<Option<Workspace>, DbError>;
 }
 
+/// Raw persisted reaction row (`(message_id, actor_key, emoji)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionRecord {
+    pub message_id: EntityId,
+    pub actor_key: String,
+    pub emoji: String,
+}
+
 #[async_trait]
 pub trait ChatStore: Send + Sync {
     async fn create_channel(&self, channel: Channel) -> Result<Channel, DbError>;
@@ -44,6 +52,23 @@ pub trait ChatStore: Send + Sync {
         channel_id: EntityId,
         limit: usize,
     ) -> Result<Vec<Message>, DbError>;
+
+    /// Toggles a single emoji reaction for `(message_id, actor_key)`.
+    /// Returns `true` if added, `false` if removed.
+    async fn toggle_reaction(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+        actor_key: &str,
+        emoji: &str,
+    ) -> Result<bool, DbError>;
+
+    async fn list_channel_reactions(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<Vec<ReactionRecord>, DbError>;
 }
 
 #[async_trait]

@@ -6,7 +6,8 @@ use futures_util::{SinkExt, StreamExt};
 use nyar_core::{Channel, EntityId, LiveCard, Message, SearchHit, User, Workspace};
 use nyar_protocol::{
     CardActionCallback, ClientFrame, CreateChannelRequest, CreateWorkspaceRequest,
-    ExecuteCardActionRequest, GatewayEvent, SendMessageRequest, ServerFrame, UpsertCardRequest,
+    ExecuteCardActionRequest, GatewayEvent, ReactionSummary, SendMessageRequest, ServerFrame,
+    ToggleReactionRequest, UpsertCardRequest,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -273,6 +274,66 @@ impl NyarClient {
             .await?
             .error_for_status()?;
         Ok(resp.json().await?)
+    }
+
+    pub async fn list_channel_reactions(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<Vec<ReactionSummary>, ClientError> {
+        let resp = self
+            .auth(self.http.get(format!(
+                "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/reactions",
+                self.base_url
+            )))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn toggle_reaction(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+        emoji: impl Into<String>,
+    ) -> Result<bool, ClientError> {
+        let resp = self
+            .auth(self.http.post(format!(
+                "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/messages/{message_id}/reactions",
+                self.base_url
+            )))
+            .json(&ToggleReactionRequest {
+                emoji: emoji.into(),
+            })
+            .send()
+            .await?
+            .error_for_status()?;
+        let body: serde_json::Value = resp.json().await?;
+        Ok(body.get("added").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    pub async fn upload_blob(
+        &self,
+        workspace_id: EntityId,
+        bytes: Vec<u8>,
+    ) -> Result<String, ClientError> {
+        let resp = self
+            .auth(self.http.post(format!(
+                "{}/v1/workspaces/{workspace_id}/blobs",
+                self.base_url
+            )))
+            .body(bytes)
+            .send()
+            .await?
+            .error_for_status()?;
+        let body: serde_json::Value = resp.json().await?;
+        Ok(body
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string())
     }
 
     pub async fn list_cards(&self, workspace_id: EntityId) -> Result<Vec<LiveCard>, ClientError> {

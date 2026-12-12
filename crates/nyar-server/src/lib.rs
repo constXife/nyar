@@ -27,7 +27,7 @@ use nyar_db::{
 use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
     CardActionCallback, CreateChannelRequest, CreateWorkspaceRequest, ExecuteCardActionRequest,
-    GatewayEvent, SendMessageRequest, UpsertCardRequest,
+    GatewayEvent, ReactionSummary, SendMessageRequest, ToggleReactionRequest, UpsertCardRequest,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -348,6 +348,14 @@ pub fn router(services: ServerServices) -> Router {
         .route(
             "/v1/workspaces/{workspace_id}/channels/{channel_id}/messages",
             get(list_messages).post(send_message),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/channels/{channel_id}/reactions",
+            get(list_channel_reactions),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/channels/{channel_id}/messages/{message_id}/reactions",
+            post(toggle_reaction),
         )
         .route(
             "/v1/workspaces/{workspace_id}/cards",
@@ -1053,6 +1061,112 @@ async fn send_message(
     }
 
     Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn list_channel_reactions(
+    headers: HeaderMap,
+    Path((workspace_id, channel_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ReactionSummary>>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ch_id = EntityId::from_uuid(channel_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, Some(ch_id))
+        .await?;
+    let my_key = ctx.actor.actor_key();
+
+    let rows = state
+        .services
+        .chat
+        .list_channel_reactions(ws_id, ch_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut order: Vec<(EntityId, String)> = Vec::new();
+    let mut counts: std::collections::HashMap<(EntityId, String), (u32, bool)> =
+        std::collections::HashMap::new();
+    for rec in rows {
+        let key = (rec.message_id, rec.emoji);
+        let entry = counts.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            (0, false)
+        });
+        entry.0 += 1;
+        if rec.actor_key == my_key {
+            entry.1 = true;
+        }
+    }
+
+    let summaries = order
+        .into_iter()
+        .filter_map(|k| {
+            counts
+                .get(&k)
+                .map(|&(count, reacted_by_me)| ReactionSummary {
+                    message_id: k.0,
+                    emoji: k.1,
+                    count,
+                    reacted_by_me,
+                })
+        })
+        .collect();
+
+    Ok(Json(summaries))
+}
+
+async fn toggle_reaction(
+    headers: HeaderMap,
+    Path((workspace_id, channel_id, message_id)): Path<(Uuid, Uuid, Uuid)>,
+    State(state): State<AppState>,
+    Json(req): Json<ToggleReactionRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ch_id = EntityId::from_uuid(channel_id);
+    let msg_id = EntityId::from_uuid(message_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::SEND_MESSAGES, Some(ch_id))
+        .await?;
+
+    let emoji = req.emoji.trim();
+    if emoji.is_empty() || emoji.len() > 32 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let actor_key = ctx.actor.actor_key();
+    let added = state
+        .services
+        .chat
+        .toggle_reaction(ws_id, ch_id, msg_id, &actor_key, emoji)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let payload = GatewayEvent::ReactionToggled {
+        workspace_id: ws_id,
+        channel_id: ch_id,
+        message_id: msg_id,
+        actor_key,
+        emoji: emoji.to_string(),
+        added,
+    };
+    if let Ok(payload_json) = serde_json::to_string(&payload)
+        && let Ok(rec) = state
+            .services
+            .events
+            .append_workspace_event(ws_id, "reaction_toggled", payload_json)
+            .await
+    {
+        state
+            .services
+            .bus
+            .publish(SequencedEvent {
+                workspace_id: ws_id,
+                seq: rec.seq,
+                payload,
+            })
+            .await;
+    }
+
+    Ok(Json(serde_json::json!({ "added": added })))
 }
 
 async fn list_cards(

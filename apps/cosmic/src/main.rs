@@ -22,8 +22,10 @@ use cosmic::{Element, executor};
 use futures_util::SinkExt;
 use nyar_client::{GatewayUpdate, NyarClient};
 use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
-use nyar_core::{ActorRef, EntityId, MessageContent};
-use nyar_protocol::{GatewayEvent, SendMessageRequest};
+use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent};
+use nyar_protocol::{
+    CreateChannelRequest, CreateWorkspaceRequest, GatewayEvent, SendMessageRequest,
+};
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
 use crate::message::{
@@ -116,6 +118,10 @@ struct App {
     right_view: RightView,
     workspaces: Vec<WorkspaceProfile>,
     active_workspace_idx: usize,
+    creating_channel: bool,
+    new_channel_name: String,
+    creating_workspace: bool,
+    new_workspace_name: String,
     active_rail_tab: RailTab,
     self_profile_menu_open: bool,
     sidebar_width: f32,
@@ -187,6 +193,10 @@ impl cosmic::Application for App {
                 right_view,
                 workspaces: default_workspaces(),
                 active_workspace_idx: 0,
+                creating_channel: false,
+                new_channel_name: String::new(),
+                creating_workspace: false,
+                new_workspace_name: String::new(),
                 active_rail_tab: RailTab::Channels,
                 self_profile_menu_open: flags.open_demo_profile_menu,
                 sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -415,8 +425,21 @@ impl cosmic::Application for App {
                 );
                 return Task::batch([logout_task, fetch_providers_task(self.client.clone())]);
             }
-            Message::Bootstrapped { channels, cards } => {
+            Message::Bootstrapped {
+                workspaces,
+                channels,
+                cards,
+            } => {
                 self.last_error = None;
+                if !workspaces.is_empty() {
+                    let handle = self.state.username.clone();
+                    self.workspaces = workspaces
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ws)| WorkspaceProfile::from_server_workspace(ws, &handle, i))
+                        .collect();
+                    self.active_workspace_idx = 0;
+                }
                 if let Some(first_ch) = channels.first() {
                     let ws_id = first_ch.workspace_id;
                     let cache = match (
@@ -452,21 +475,38 @@ impl cosmic::Application for App {
                     return self.fetch_messages_task(channel_id);
                 }
             }
+            Message::WorkspaceLoaded { channels, cards } => {
+                self.last_error = None;
+                self.reactions_by_message.clear();
+                self.center_view = CenterView::Channel;
+                self.state.set_channels(channels);
+                self.state.set_cards(cards);
+                if let Some(channel_id) = self.state.active_channel_id {
+                    return self.fetch_messages_task(channel_id);
+                }
+            }
             Message::MessagesLoaded {
                 channel_id,
                 messages,
+                reactions,
             } => {
                 if let Some(ref cache) = self.local_cache {
                     let _ = cache.upsert_messages(&messages);
                 }
-                if let Some(first) = messages.first() {
+                for m in &messages {
+                    self.reactions_by_message.remove(&m.id);
+                }
+                for r in reactions {
                     self.reactions_by_message
-                        .entry(first.id)
-                        .or_insert_with(|| vec![("👀".into(), 2, false), ("🚀".into(), 1, true)]);
-                    if self.open_demo_context_menu {
-                        self.context_menu = Some((first.id, MenuAnchor::Button));
-                        self.hovered_message_id = Some(first.id);
-                    }
+                        .entry(r.message_id)
+                        .or_default()
+                        .push((r.emoji, r.count, r.reacted_by_me));
+                }
+                if let Some(first) = messages.first()
+                    && self.open_demo_context_menu
+                {
+                    self.context_menu = Some((first.id, MenuAnchor::Button));
+                    self.hovered_message_id = Some(first.id);
                 }
                 self.state.set_messages(channel_id, messages);
                 if self.screenshot_path.is_some() && !self.screenshot_requested {
@@ -478,6 +518,140 @@ impl cosmic::Application for App {
                         |()| cosmic::Action::App(Message::CaptureScreenshot),
                     );
                 }
+            }
+            Message::ReactionsLoaded { reactions } => {
+                let msg_ids: Vec<EntityId> =
+                    self.state.active_messages().iter().map(|m| m.id).collect();
+                for id in msg_ids {
+                    self.reactions_by_message.remove(&id);
+                }
+                for r in reactions {
+                    self.reactions_by_message
+                        .entry(r.message_id)
+                        .or_default()
+                        .push((r.emoji, r.count, r.reacted_by_me));
+                }
+            }
+            Message::ToggleCreateChannel => {
+                self.creating_channel = !self.creating_channel;
+                self.creating_workspace = false;
+                self.new_channel_name.clear();
+            }
+            Message::NewChannelNameChanged(name) => {
+                self.new_channel_name = name;
+            }
+            Message::SubmitCreateChannel => {
+                let raw = self.new_channel_name.trim().to_lowercase();
+                let slug: String = raw
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+                let slug = slug.trim_matches('-').to_string();
+                let Some(ws_id) = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .and_then(|w| w.id)
+                else {
+                    return Task::none();
+                };
+                if slug.is_empty() {
+                    self.creating_channel = false;
+                    return Task::none();
+                }
+                self.creating_channel = false;
+                self.new_channel_name.clear();
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .create_channel(
+                                ws_id,
+                                CreateChannelRequest {
+                                    name: slug,
+                                    kind: ChannelKind::Text,
+                                    encrypted: false,
+                                },
+                            )
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    |res| cosmic::Action::App(Message::ChannelCreated(res)),
+                );
+            }
+            Message::ChannelCreated(Ok(ch)) => {
+                let ch_id = ch.id;
+                self.state.channels.push(ch);
+                self.state.select_channel(ch_id);
+                self.center_view = CenterView::Channel;
+                return self.fetch_messages_task(ch_id);
+            }
+            Message::ChannelCreated(Err(err)) => {
+                self.last_error = Some(format!("Failed to create channel: {err}"));
+            }
+            Message::ToggleCreateWorkspace => {
+                self.creating_workspace = !self.creating_workspace;
+                self.creating_channel = false;
+                self.new_workspace_name.clear();
+            }
+            Message::NewWorkspaceNameChanged(name) => {
+                self.new_workspace_name = name;
+            }
+            Message::SubmitCreateWorkspace => {
+                let name = self.new_workspace_name.trim().to_string();
+                if name.is_empty() {
+                    self.creating_workspace = false;
+                    return Task::none();
+                }
+                let slug: String = name
+                    .to_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                let slug = slug.trim_matches('-').to_string();
+                if slug.is_empty() {
+                    self.creating_workspace = false;
+                    return Task::none();
+                }
+                self.creating_workspace = false;
+                self.new_workspace_name.clear();
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        let ws = client
+                            .create_workspace(CreateWorkspaceRequest { slug, name })
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let _ = client
+                            .create_channel(
+                                ws.id,
+                                CreateChannelRequest {
+                                    name: "general".into(),
+                                    kind: ChannelKind::Text,
+                                    encrypted: false,
+                                },
+                            )
+                            .await;
+                        Ok(ws)
+                    },
+                    |res| cosmic::Action::App(Message::WorkspaceCreated(res)),
+                );
+            }
+            Message::WorkspaceCreated(Ok(ws)) => {
+                let idx = self.workspaces.len();
+                let handle = self.state.username.clone();
+                self.workspaces
+                    .push(WorkspaceProfile::from_server_workspace(&ws, &handle, idx));
+                self.active_workspace_idx = idx;
+                return load_workspace_task(self.client.clone(), ws.id);
+            }
+            Message::WorkspaceCreated(Err(err)) => {
+                self.last_error = Some(format!("Failed to create workspace: {err}"));
             }
             Message::SelectChannel(channel_id) => {
                 self.state.select_channel(channel_id);
@@ -536,9 +710,10 @@ impl cosmic::Application for App {
                     self.active_workspace_idx = idx;
                     self.self_profile_menu_open = false;
                     self.context_menu = None;
-                    let ws_name = self.workspaces[idx].name;
-                    let handle = self.workspaces[idx].handle;
-                    self.toast = Some(format!("Switched to {ws_name} as @{handle} (mockup)"));
+                    self.toast = None;
+                    if let Some(ws_id) = self.workspaces[idx].id {
+                        return load_workspace_task(self.client.clone(), ws_id);
+                    }
                 }
             }
             Message::SelectRailTab(tab) => {
@@ -621,9 +796,26 @@ impl cosmic::Application for App {
                         *reacted_by_me = true;
                     }
                 } else {
-                    list.push((emoji, 1, true));
+                    list.push((emoji.clone(), 1, true));
                 }
                 self.context_menu = None;
+                if let Some(ch) = self.state.active_channel() {
+                    let ws_id = ch.workspace_id;
+                    let ch_id = ch.id;
+                    let client = self.client.clone();
+                    return Task::perform(
+                        async move {
+                            let _ = client
+                                .toggle_reaction(ws_id, ch_id, message_id, emoji)
+                                .await;
+                            client
+                                .list_channel_reactions(ws_id, ch_id)
+                                .await
+                                .unwrap_or_default()
+                        },
+                        |reactions| cosmic::Action::App(Message::ReactionsLoaded { reactions }),
+                    );
+                }
             }
             Message::InsertDraftSnippet(snippet) => {
                 self.composer_popover = ComposerPopover::None;
@@ -718,6 +910,16 @@ impl cosmic::Application for App {
                     self.state.connection = ConnectionState::Disconnected(reason);
                 }
                 GatewayUpdate::Event(event) => {
+                    let refresh_reactions = match &event {
+                        GatewayEvent::ReactionToggled {
+                            workspace_id,
+                            channel_id,
+                            ..
+                        } if self.state.active_channel_id == Some(*channel_id) => {
+                            Some((*workspace_id, *channel_id))
+                        }
+                        _ => None,
+                    };
                     if let Some(ref cache) = self.local_cache {
                         match &event {
                             GatewayEvent::MessageCreated { message } => {
@@ -726,10 +928,23 @@ impl cosmic::Application for App {
                             GatewayEvent::CardUpserted { card, .. } => {
                                 let _ = cache.upsert_card(card);
                             }
-                            GatewayEvent::CardActionExecuted { .. } => {}
+                            GatewayEvent::CardActionExecuted { .. }
+                            | GatewayEvent::ReactionToggled { .. } => {}
                         }
                     }
                     self.state.apply_gateway_event(event);
+                    if let Some((ws_id, ch_id)) = refresh_reactions {
+                        let client = self.client.clone();
+                        return Task::perform(
+                            async move {
+                                client
+                                    .list_channel_reactions(ws_id, ch_id)
+                                    .await
+                                    .unwrap_or_default()
+                            },
+                            |reactions| cosmic::Action::App(Message::ReactionsLoaded { reactions }),
+                        );
+                    }
                 }
                 GatewayUpdate::ResyncRequired { reason, .. } => {
                     self.last_error = Some(format!("Resync required: {reason}"));
@@ -773,6 +988,10 @@ impl cosmic::Application for App {
             active_ws,
             &self.center_view,
             self.sidebar_width,
+            self.creating_channel,
+            &self.new_channel_name,
+            self.creating_workspace,
+            &self.new_workspace_name,
         );
         let resize_handle = sidebar_resize_handle(self.sidebar_width, Message::ResizeSidebar);
         let center = self.view_center();
@@ -818,17 +1037,24 @@ impl App {
         let client = self.client.clone();
         Task::perform(
             async move {
-                client
+                let messages = client
                     .list_messages(workspace_id, channel_id, 100)
                     .await
-                    .map(|messages| (channel_id, messages))
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                let reactions = client
+                    .list_channel_reactions(workspace_id, channel_id)
+                    .await
+                    .unwrap_or_default();
+                Ok::<_, String>((channel_id, messages, reactions))
             },
             |res| match res {
-                Ok((channel_id, messages)) => cosmic::Action::App(Message::MessagesLoaded {
-                    channel_id,
-                    messages,
-                }),
+                Ok((channel_id, messages, reactions)) => {
+                    cosmic::Action::App(Message::MessagesLoaded {
+                        channel_id,
+                        messages,
+                        reactions,
+                    })
+                }
                 Err(err) => cosmic::Action::App(Message::Error(err)),
             },
         )
@@ -1222,12 +1448,38 @@ fn bootstrap_task(client: NyarClient) -> Task<Message> {
                 .list_cards(ws.id)
                 .await
                 .map_err(|e| BootstrapErr::Other(e.to_string()))?;
-            Ok::<_, BootstrapErr>((channels, cards))
+            Ok::<_, BootstrapErr>((workspaces, channels, cards))
         },
         |res| match res {
-            Ok((channels, cards)) => cosmic::Action::App(Message::Bootstrapped { channels, cards }),
+            Ok((workspaces, channels, cards)) => cosmic::Action::App(Message::Bootstrapped {
+                workspaces,
+                channels,
+                cards,
+            }),
             Err(BootstrapErr::Unauthorized) => cosmic::Action::App(Message::AuthRequired),
             Err(BootstrapErr::Other(err)) => cosmic::Action::App(Message::Error(err)),
+        },
+    )
+}
+
+fn load_workspace_task(client: NyarClient, workspace_id: EntityId) -> Task<Message> {
+    Task::perform(
+        async move {
+            let channels = client
+                .list_channels(workspace_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let cards = client
+                .list_cards(workspace_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((channels, cards))
+        },
+        |res| match res {
+            Ok((channels, cards)) => {
+                cosmic::Action::App(Message::WorkspaceLoaded { channels, cards })
+            }
+            Err(err) => cosmic::Action::App(Message::Error(err)),
         },
     )
 }

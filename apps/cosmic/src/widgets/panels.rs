@@ -40,7 +40,7 @@ pub fn view_workspace_rail<'a>(
         let inner: Element<'a, Message> = if ws.use_logo {
             brand_mark()
         } else {
-            widget::text::title3(ws.short_mark).into()
+            widget::text::title3(ws.short_mark.as_str()).into()
         };
 
         let icon_box = widget::container(inner)
@@ -115,11 +115,7 @@ pub fn view_workspace_rail<'a>(
         ws_col = ws_col.push(row);
     }
 
-    let add_ws_btn = rail_svg_button(
-        SVG_PLUS,
-        false,
-        Message::CardActionClicked("Add or join workspace / server".into()),
-    );
+    let add_ws_btn = rail_svg_button(SVG_PLUS, false, Message::ToggleCreateWorkspace);
     ws_col = ws_col.push(add_ws_btn);
 
     let nav_col = widget::column::with_children(vec![
@@ -268,16 +264,16 @@ fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message>
     let header = widget::column::with_children(vec![
         muted_caption(&format!("WORKSPACE · {}", ws.name.to_uppercase())),
         widget::row::with_children(vec![
-            widget::text::title4(ws.display_name).into(),
+            widget::text::title4(ws.display_name.as_str()).into(),
             widget::space::horizontal().into(),
             tone_pill(&format!("@{}", ws.handle), Tone::Brand),
         ])
         .align_y(Alignment::Center)
         .into(),
-        muted_caption(ws.role_label),
+        muted_caption(&ws.role_label),
         widget::row::with_children(vec![
             colored_caption("●", dot_color),
-            muted_caption(ws.custom_status),
+            muted_caption(&ws.custom_status),
         ])
         .spacing(6)
         .align_y(Alignment::Center)
@@ -363,11 +359,16 @@ fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message>
     popup_card(col, Length::Fixed(310.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view_sidebar<'a>(
     state: &'a AppState,
     workspace: &'a WorkspaceProfile,
     center_view: &'a CenterView,
     width: f32,
+    creating_channel: bool,
+    new_channel_name: &'a str,
+    creating_workspace: bool,
+    new_workspace_name: &'a str,
 ) -> Element<'a, Message> {
     let (dot_color, conn_label) = match &state.connection {
         ConnectionState::Connected => (
@@ -379,7 +380,7 @@ pub fn view_sidebar<'a>(
     };
 
     let workspace_header = widget::column::with_children(vec![
-        widget::row::with_children(vec![widget::text::title4(workspace.name).into()])
+        widget::row::with_children(vec![widget::text::title4(workspace.name.as_str()).into()])
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
@@ -405,9 +406,54 @@ pub fn view_sidebar<'a>(
     .padding([8, 12])
     .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm));
 
-    let mut general_col = widget::column::with_capacity(state.channels.len() + 6)
+    let add_ch_btn = widget::button::custom(
+        widget::container(muted_caption("+"))
+            .padding([0, 6])
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .class(flat_hover_button_class(TOKENS.radius_sm))
+    .on_press(Message::ToggleCreateChannel);
+
+    let mut general_col = widget::column::with_capacity(state.channels.len() + 8)
         .spacing(4)
-        .push(widget::container(muted_caption("▾  GENERAL")).padding([0, 4, 4, 4]));
+        .push(
+            widget::container(
+                widget::row::with_children(vec![
+                    muted_caption("▾  CHANNELS"),
+                    widget::space::horizontal().into(),
+                    add_ch_btn.into(),
+                ])
+                .align_y(Alignment::Center),
+            )
+            .padding([0, 4, 4, 4]),
+        );
+
+    if creating_channel {
+        general_col = general_col.push(
+            widget::row::with_children(vec![
+                widget::text_input("new-channel", new_channel_name)
+                    .on_input(Message::NewChannelNameChanged)
+                    .on_submit(|_| Message::SubmitCreateChannel)
+                    .into(),
+            ])
+            .padding([0, 2, 4, 2]),
+        );
+    }
+
+    if creating_workspace {
+        general_col = general_col.push(
+            widget::column::with_children(vec![
+                muted_caption("NEW WORKSPACE"),
+                widget::text_input("workspace name", new_workspace_name)
+                    .on_input(Message::NewWorkspaceNameChanged)
+                    .on_submit(|_| Message::SubmitCreateWorkspace)
+                    .into(),
+            ])
+            .spacing(4)
+            .padding([0, 2, 6, 2]),
+        );
+    }
 
     let mut payments_team_col = widget::column::with_capacity(state.channels.len() + 2)
         .spacing(4)

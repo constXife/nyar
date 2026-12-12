@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use cosmic::iced::widget::text_editor;
 use cosmic::iced::window;
 use nyar_client::{AuthProvidersInfo, AuthSessionResponse, GatewayUpdate};
-use nyar_core::{Channel, EntityId, LiveCard, Message as ChatMessage};
+use nyar_core::{Channel, EntityId, LiveCard, Message as ChatMessage, Workspace};
+use nyar_protocol::ReactionSummary;
 
 #[derive(Clone, Debug)]
 pub struct Flags {
@@ -53,42 +54,55 @@ impl PresenceStatus {
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceProfile {
-    pub name: &'static str,
-    pub short_mark: &'static str,
+    pub id: Option<EntityId>,
+    pub name: String,
+    pub short_mark: String,
     pub use_logo: bool,
-    pub display_name: &'static str,
-    pub handle: &'static str,
-    pub role_label: &'static str,
-    pub custom_status: &'static str,
+    pub display_name: String,
+    pub handle: String,
+    pub role_label: String,
+    pub custom_status: String,
     pub presence: PresenceStatus,
     pub has_urgent_alert: bool,
 }
 
-pub fn default_workspaces() -> Vec<WorkspaceProfile> {
-    vec![
-        WorkspaceProfile {
-            name: "Acme Core",
-            short_mark: "A",
-            use_logo: true,
-            display_name: "Alice K.",
-            handle: "alice",
-            role_label: "Staff Backend · @oncall",
-            custom_status: "Watching payments rollout",
-            presence: PresenceStatus::OnCall,
-            has_urgent_alert: true,
-        },
-        WorkspaceProfile {
-            name: "nyar-oss",
-            short_mark: "N",
-            use_logo: false,
-            display_name: "constxife",
-            handle: "constxife",
-            role_label: "Maintainer",
-            custom_status: "Building desktop client",
+impl WorkspaceProfile {
+    pub fn from_server_workspace(ws: &Workspace, handle: &str, idx: usize) -> Self {
+        let short_mark = ws
+            .name
+            .chars()
+            .next()
+            .unwrap_or('N')
+            .to_uppercase()
+            .to_string();
+        Self {
+            id: Some(ws.id),
+            name: ws.name.clone(),
+            short_mark,
+            use_logo: idx == 0,
+            display_name: handle.to_string(),
+            handle: handle.to_string(),
+            role_label: "Member".to_string(),
+            custom_status: "Connected".to_string(),
             presence: PresenceStatus::Online,
             has_urgent_alert: false,
-        },
-    ]
+        }
+    }
+}
+
+pub fn default_workspaces() -> Vec<WorkspaceProfile> {
+    vec![WorkspaceProfile {
+        id: None,
+        name: "nyar".into(),
+        short_mark: "N".into(),
+        use_logo: true,
+        display_name: "alice".into(),
+        handle: "alice".into(),
+        role_label: "Member".into(),
+        custom_status: "Connecting...".into(),
+        presence: PresenceStatus::Online,
+        has_urgent_alert: false,
+    }]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,13 +154,30 @@ pub enum Message {
     AuthFailed(String),
     SignOut,
     Bootstrapped {
+        workspaces: Vec<Workspace>,
+        channels: Vec<Channel>,
+        cards: Vec<LiveCard>,
+    },
+    WorkspaceLoaded {
         channels: Vec<Channel>,
         cards: Vec<LiveCard>,
     },
     MessagesLoaded {
         channel_id: EntityId,
         messages: Vec<ChatMessage>,
+        reactions: Vec<ReactionSummary>,
     },
+    ReactionsLoaded {
+        reactions: Vec<ReactionSummary>,
+    },
+    ToggleCreateChannel,
+    NewChannelNameChanged(String),
+    SubmitCreateChannel,
+    ChannelCreated(Result<Channel, String>),
+    ToggleCreateWorkspace,
+    NewWorkspaceNameChanged(String),
+    SubmitCreateWorkspace,
+    WorkspaceCreated(Result<Workspace, String>),
     SelectChannel(EntityId),
     OpenCardRoom {
         channel_id: EntityId,

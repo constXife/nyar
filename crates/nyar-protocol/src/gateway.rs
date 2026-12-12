@@ -58,4 +58,12 @@ pub enum GatewayEvent {
     CardActionExecuted {
         callback: CardActionCallback,
     },
+    ReactionToggled {
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+        actor_key: String,
+        emoji: String,
+        added: bool,
+    },
 }
