@@ -59,6 +59,7 @@ pub fn view_message_row<'a>(
 
     let mut header_row = widget::row::with_children(vec![
         widget::button::link(author_name.clone())
+            .padding(0)
             .on_press(Message::OpenProfile(author_name))
             .into(),
         muted_caption(&msg.created_at.format("%H:%M").to_string()),
