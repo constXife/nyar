@@ -54,6 +54,19 @@ pub struct OidcStartInfo {
     pub state: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: EntityId,
+    pub device_name: Option<String>,
+    pub user_agent: Option<String>,
+    pub ip_address: Option<String>,
+    pub location: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub is_current: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum GatewayUpdate {
     Connected {
@@ -72,6 +85,7 @@ pub enum GatewayUpdate {
 pub struct NyarClient {
     base_url: String,
     token: Option<String>,
+    device_name: Option<String>,
     http: reqwest::Client,
 }
 
@@ -81,6 +95,7 @@ impl NyarClient {
         Self {
             base_url,
             token: None,
+            device_name: None,
             http: reqwest::Client::new(),
         }
     }
@@ -90,11 +105,19 @@ impl NyarClient {
         self
     }
 
-    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.token {
-            Some(tok) => req.bearer_auth(tok),
-            None => req,
+    pub fn with_device_name(mut self, device_name: impl Into<String>) -> Self {
+        self.device_name = Some(device_name.into());
+        self
+    }
+
+    fn auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(ref tok) = self.token {
+            req = req.bearer_auth(tok);
         }
+        if let Some(ref dev) = self.device_name {
+            req = req.header("x-nyar-device", dev);
+        }
+        req
     }
 
     pub fn base_url(&self) -> &str {
@@ -121,11 +144,11 @@ impl NyarClient {
         password: &str,
     ) -> Result<AuthSessionResponse, ClientError> {
         let resp = self
-            .http
-            .post(format!("{}/v1/auth/login", self.base_url))
+            .auth(self.http.post(format!("{}/v1/auth/login", self.base_url)))
             .json(&serde_json::json!({
                 "handle": handle,
                 "password": password,
+                "device_name": self.device_name,
             }))
             .send()
             .await?
@@ -141,13 +164,16 @@ impl NyarClient {
         invite_code: Option<&str>,
     ) -> Result<AuthSessionResponse, ClientError> {
         let resp = self
-            .http
-            .post(format!("{}/v1/auth/register", self.base_url))
+            .auth(
+                self.http
+                    .post(format!("{}/v1/auth/register", self.base_url)),
+            )
             .json(&serde_json::json!({
                 "handle": handle,
                 "display_name": display_name,
                 "password": password,
                 "invite_code": invite_code,
+                "device_name": self.device_name,
             }))
             .send()
             .await?
@@ -180,6 +206,40 @@ impl NyarClient {
             .await?
             .error_for_status()?;
         Ok(())
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, ClientError> {
+        let resp = self
+            .auth(self.http.get(format!("{}/v1/auth/sessions", self.base_url)))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn revoke_session(&self, session_id: EntityId) -> Result<(), ClientError> {
+        let _ = self
+            .auth(
+                self.http
+                    .delete(format!("{}/v1/auth/sessions/{session_id}", self.base_url)),
+            )
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn revoke_other_sessions(&self) -> Result<u64, ClientError> {
+        let resp = self
+            .auth(
+                self.http
+                    .delete(format!("{}/v1/auth/sessions", self.base_url)),
+            )
+            .send()
+            .await?
+            .error_for_status()?;
+        let body: serde_json::Value = resp.json().await?;
+        Ok(body.get("revoked").and_then(|v| v.as_u64()).unwrap_or(0))
     }
 
     pub fn gateway_ws_url(&self) -> String {

@@ -156,6 +156,11 @@ pub struct SessionRecord {
     pub id: EntityId,
     pub user_id: EntityId,
     pub token_hash: String,
+    pub device_name: Option<String>,
+    pub user_agent: Option<String>,
+    pub ip_address: Option<String>,
+    pub location: Option<String>,
+    pub last_seen_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -205,6 +210,26 @@ pub trait AuthStore: Send + Sync {
     -> Result<Option<SessionRecord>, DbError>;
 
     async fn revoke_session_by_hash(&self, token_hash: &str) -> Result<(), DbError>;
+
+    async fn list_user_sessions(&self, user_id: EntityId) -> Result<Vec<SessionRecord>, DbError>;
+
+    async fn revoke_session_by_id(
+        &self,
+        user_id: EntityId,
+        session_id: EntityId,
+    ) -> Result<bool, DbError>;
+
+    async fn revoke_other_sessions(
+        &self,
+        user_id: EntityId,
+        keep_token_hash: &str,
+    ) -> Result<u64, DbError>;
+
+    async fn touch_session_last_seen(
+        &self,
+        token_hash: &str,
+        seen_at: DateTime<Utc>,
+    ) -> Result<(), DbError>;
 
     async fn create_app_token(&self, token: AppTokenRecord) -> Result<(), DbError>;
 

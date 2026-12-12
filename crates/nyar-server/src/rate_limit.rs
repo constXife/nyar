@@ -67,6 +67,10 @@ impl AuthRateLimiter {
         }
     }
 
+    pub fn trust_proxy_headers(&self) -> bool {
+        self.config.trust_proxy_headers
+    }
+
     pub fn client_ip(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
         if self.config.trust_proxy_headers {
             if let Some(ip) = headers

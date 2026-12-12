@@ -123,6 +123,13 @@ impl AuthProvider for DbAuthProvider {
             if sess.revoked_at.is_some() || sess.expires_at <= now {
                 return Err(AuthError::Unauthorized);
             }
+            // Throttled last_seen_at update (at most once every 5 minutes) to avoid write amplification.
+            if now.signed_duration_since(sess.last_seen_at) >= chrono::Duration::minutes(5) {
+                let _ = self
+                    .auth_store
+                    .touch_session_last_seen(&token_hash, now)
+                    .await;
+            }
             let user = self
                 .auth_store
                 .get_user_by_id(sess.user_id)

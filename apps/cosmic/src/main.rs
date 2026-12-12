@@ -278,7 +278,7 @@ impl cosmic::Application for App {
                 }
                 self.login_form.submitting = true;
                 self.login_form.error = None;
-                let client = NyarClient::new(&server_url);
+                let client = NyarClient::new(&server_url).with_device_name(cosmic_device_name());
                 let mode = self.login_form.mode;
                 let display_name = self.login_form.display_name.trim().to_string();
                 let invite_code = self.login_form.invite_code.trim().to_string();
@@ -1603,6 +1603,17 @@ fn fetch_providers_task(client: NyarClient) -> Task<Message> {
             )),
         },
     )
+}
+
+fn cosmic_device_name() -> String {
+    let host = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match host {
+        Some(h) => format!("nyar COSMIC ({h})"),
+        None => "nyar COSMIC (Linux)".to_string(),
+    }
 }
 
 fn save_screenshot_png(

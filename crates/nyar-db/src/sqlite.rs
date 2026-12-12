@@ -149,6 +149,29 @@ fn card_status_str(status: CardStatus) -> &'static str {
     }
 }
 
+fn decode_session_row(r: &sqlx::sqlite::SqliteRow) -> Result<SessionRecord, DbError> {
+    let created_at = parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?;
+    let last_seen_raw: Option<String> = r.try_get("last_seen_at").map_err(map_sqlx)?;
+    let revoked_raw: Option<String> = r.try_get("revoked_at").map_err(map_sqlx)?;
+    Ok(SessionRecord {
+        id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+        user_id: parse_id(&r.try_get::<String, _>("user_id").map_err(map_sqlx)?)?,
+        token_hash: r.try_get("token_hash").map_err(map_sqlx)?,
+        device_name: r.try_get("device_name").map_err(map_sqlx)?,
+        user_agent: r.try_get("user_agent").map_err(map_sqlx)?,
+        ip_address: r.try_get("ip_address").map_err(map_sqlx)?,
+        location: r.try_get("location").map_err(map_sqlx)?,
+        last_seen_at: last_seen_raw
+            .as_deref()
+            .map(parse_dt)
+            .transpose()?
+            .unwrap_or(created_at),
+        expires_at: parse_dt(&r.try_get::<String, _>("expires_at").map_err(map_sqlx)?)?,
+        revoked_at: revoked_raw.as_deref().map(parse_dt).transpose()?,
+        created_at,
+    })
+}
+
 fn decode_message_row(row: &sqlx::sqlite::SqliteRow) -> Result<Message, DbError> {
     let id_str: String = row.try_get("id").map_err(map_sqlx)?;
     let ws_str: String = row.try_get("workspace_id").map_err(map_sqlx)?;
@@ -1138,12 +1161,18 @@ impl AuthStore for SqliteStore {
 
     async fn create_session(&self, session: SessionRecord) -> Result<(), DbError> {
         sqlx::query(
-            "INSERT INTO sessions (id, user_id, token_hash, expires_at, revoked_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO sessions
+                (id, user_id, token_hash, device_name, user_agent, ip_address, location, last_seen_at, expires_at, revoked_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .bind(session.id.to_string())
         .bind(session.user_id.to_string())
         .bind(&session.token_hash)
+        .bind(&session.device_name)
+        .bind(&session.user_agent)
+        .bind(&session.ip_address)
+        .bind(&session.location)
+        .bind(session.last_seen_at.to_rfc3339())
         .bind(session.expires_at.to_rfc3339())
         .bind(session.revoked_at.map(|d| d.to_rfc3339()))
         .bind(session.created_at.to_rfc3339())
@@ -1158,7 +1187,7 @@ impl AuthStore for SqliteStore {
         token_hash: &str,
     ) -> Result<Option<SessionRecord>, DbError> {
         let row = sqlx::query(
-            "SELECT id, user_id, token_hash, expires_at, revoked_at, created_at
+            "SELECT id, user_id, token_hash, device_name, user_agent, ip_address, location, last_seen_at, expires_at, revoked_at, created_at
              FROM sessions WHERE token_hash = ?1",
         )
         .bind(token_hash)
@@ -1166,23 +1195,81 @@ impl AuthStore for SqliteStore {
         .await
         .map_err(map_sqlx)?;
 
-        row.map(|r| {
-            let revoked_raw: Option<String> = r.try_get("revoked_at").map_err(map_sqlx)?;
-            Ok(SessionRecord {
-                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
-                user_id: parse_id(&r.try_get::<String, _>("user_id").map_err(map_sqlx)?)?,
-                token_hash: r.try_get("token_hash").map_err(map_sqlx)?,
-                expires_at: parse_dt(&r.try_get::<String, _>("expires_at").map_err(map_sqlx)?)?,
-                revoked_at: revoked_raw.as_deref().map(parse_dt).transpose()?,
-                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
-            })
-        })
-        .transpose()
+        row.as_ref().map(decode_session_row).transpose()
     }
 
     async fn revoke_session_by_hash(&self, token_hash: &str) -> Result<(), DbError> {
         sqlx::query("UPDATE sessions SET revoked_at = ?1 WHERE token_hash = ?2")
             .bind(Utc::now().to_rfc3339())
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn list_user_sessions(&self, user_id: EntityId) -> Result<Vec<SessionRecord>, DbError> {
+        let now_str = Utc::now().to_rfc3339();
+        let rows = sqlx::query(
+            "SELECT id, user_id, token_hash, device_name, user_agent, ip_address, location, last_seen_at, expires_at, revoked_at, created_at
+             FROM sessions
+             WHERE user_id = ?1 AND revoked_at IS NULL AND expires_at > ?2
+             ORDER BY COALESCE(last_seen_at, created_at) DESC",
+        )
+        .bind(user_id.to_string())
+        .bind(now_str)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.iter().map(decode_session_row).collect()
+    }
+
+    async fn revoke_session_by_id(
+        &self,
+        user_id: EntityId,
+        session_id: EntityId,
+    ) -> Result<bool, DbError> {
+        let affected = sqlx::query(
+            "UPDATE sessions SET revoked_at = ?1
+             WHERE user_id = ?2 AND id = ?3 AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(user_id.to_string())
+        .bind(session_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    async fn revoke_other_sessions(
+        &self,
+        user_id: EntityId,
+        keep_token_hash: &str,
+    ) -> Result<u64, DbError> {
+        let affected = sqlx::query(
+            "UPDATE sessions SET revoked_at = ?1
+             WHERE user_id = ?2 AND token_hash != ?3 AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(user_id.to_string())
+        .bind(keep_token_hash)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        Ok(affected)
+    }
+
+    async fn touch_session_last_seen(
+        &self,
+        token_hash: &str,
+        seen_at: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        sqlx::query("UPDATE sessions SET last_seen_at = ?1 WHERE token_hash = ?2")
+            .bind(seen_at.to_rfc3339())
             .bind(token_hash)
             .execute(&self.pool)
             .await

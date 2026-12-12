@@ -223,12 +223,29 @@ struct RegisterRequest {
     password: String,
     #[serde(default)]
     invite_code: Option<String>,
+    #[serde(default)]
+    device_name: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct LoginRequest {
     handle: String,
     password: String,
+    #[serde(default)]
+    device_name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionInfo {
+    id: EntityId,
+    device_name: Option<String>,
+    user_agent: Option<String>,
+    ip_address: Option<String>,
+    location: Option<String>,
+    created_at: chrono::DateTime<Utc>,
+    last_seen_at: chrono::DateTime<Utc>,
+    expires_at: chrono::DateTime<Utc>,
+    is_current: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -319,6 +336,14 @@ pub fn router(services: ServerServices) -> Router {
         .route("/v1/auth/login", post(login_local))
         .route("/v1/auth/logout", post(logout_session))
         .route("/v1/auth/me", get(auth_me))
+        .route(
+            "/v1/auth/sessions",
+            get(list_sessions).delete(revoke_other_sessions),
+        )
+        .route(
+            "/v1/auth/sessions/{session_id}",
+            axum::routing::delete(revoke_session),
+        )
         .route("/v1/auth/oidc/start", get(oidc_start))
         .route("/v1/auth/oidc/callback", get(oidc_callback))
         .route("/v1/gateway", get(ws_gateway))
@@ -405,6 +430,61 @@ async fn auth_providers(State(state): State<AppState>) -> Json<AuthProvidersResp
     })
 }
 
+struct SessionMeta {
+    device_name: Option<String>,
+    user_agent: Option<String>,
+    ip_address: Option<String>,
+    location: Option<String>,
+}
+
+fn extract_session_meta(
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    rate_limiter: &AuthRateLimiter,
+    explicit_device: Option<&str>,
+) -> SessionMeta {
+    let device_name = explicit_device
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-nyar-device")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(|s| s.chars().take(120).collect());
+
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(200).collect());
+
+    let ip_raw = rate_limiter.client_ip(peer, headers);
+    let ip_address = (ip_raw != "unknown").then_some(ip_raw);
+
+    let location = if rate_limiter.trust_proxy_headers() {
+        headers
+            .get("x-geo-location")
+            .or_else(|| headers.get("cf-ipcountry"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(80).collect())
+    } else {
+        None
+    };
+
+    SessionMeta {
+        device_name,
+        user_agent,
+        ip_address,
+        location,
+    }
+}
+
 async fn ensure_default_workspace_membership(services: &ServerServices, user_id: EntityId) {
     let Ok(workspaces) = services.workspaces.list_workspaces().await else {
         return;
@@ -481,6 +561,12 @@ async fn register_local(
 
     let raw_token = nyar_crypto::generate_prefixed_token(SESSION_TOKEN_PREFIX);
     let expires_at = now + Duration::days(30);
+    let meta = extract_session_meta(
+        peer,
+        &headers,
+        &state.services.rate_limiter,
+        req.device_name.as_deref(),
+    );
     state
         .services
         .auth_store
@@ -488,6 +574,11 @@ async fn register_local(
             id: EntityId::now(),
             user_id: saved_user.id,
             token_hash: nyar_crypto::sha256_hex(raw_token.as_bytes()),
+            device_name: meta.device_name,
+            user_agent: meta.user_agent,
+            ip_address: meta.ip_address,
+            location: meta.location,
+            last_seen_at: now,
             expires_at,
             revoked_at: None,
             created_at: now,
@@ -534,6 +625,12 @@ async fn login_local(
     let now = Utc::now();
     let raw_token = nyar_crypto::generate_prefixed_token(SESSION_TOKEN_PREFIX);
     let expires_at = now + Duration::days(30);
+    let meta = extract_session_meta(
+        peer,
+        &headers,
+        &state.services.rate_limiter,
+        req.device_name.as_deref(),
+    );
     state
         .services
         .auth_store
@@ -541,6 +638,11 @@ async fn login_local(
             id: EntityId::now(),
             user_id: user.id,
             token_hash: nyar_crypto::sha256_hex(raw_token.as_bytes()),
+            device_name: meta.device_name,
+            user_agent: meta.user_agent,
+            ip_address: meta.ip_address,
+            location: meta.location,
+            last_seen_at: now,
             expires_at,
             revoked_at: None,
             created_at: now,
@@ -586,6 +688,101 @@ async fn auth_me(
         .map_err(|_| StatusCode::UNAUTHORIZED)
 }
 
+async fn list_sessions(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SessionInfo>>, StatusCode> {
+    let ctx = state
+        .services
+        .auth
+        .authenticate(&headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let ActorRef::User { id: user_id, .. } = ctx.actor else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let current_hash = extract_bearer_token(&headers)
+        .filter(|t| t.starts_with(SESSION_TOKEN_PREFIX))
+        .map(|t| nyar_crypto::sha256_hex(t.as_bytes()));
+
+    let rows = state
+        .services
+        .auth_store
+        .list_user_sessions(user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let sessions = rows
+        .into_iter()
+        .map(|s| SessionInfo {
+            id: s.id,
+            device_name: s.device_name,
+            user_agent: s.user_agent,
+            ip_address: s.ip_address,
+            location: s.location,
+            created_at: s.created_at,
+            last_seen_at: s.last_seen_at,
+            expires_at: s.expires_at,
+            is_current: current_hash.as_deref() == Some(s.token_hash.as_str()),
+        })
+        .collect();
+
+    Ok(Json(sessions))
+}
+
+async fn revoke_session(
+    headers: HeaderMap,
+    Path(session_id): Path<Uuid>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, StatusCode> {
+    let ctx = state
+        .services
+        .auth
+        .authenticate(&headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let ActorRef::User { id: user_id, .. } = ctx.actor else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let revoked = state
+        .services
+        .auth_store
+        .revoke_session_by_id(user_id, EntityId::from_uuid(session_id))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if revoked {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+async fn revoke_other_sessions(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let ctx = state
+        .services
+        .auth
+        .authenticate(&headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let ActorRef::User { id: user_id, .. } = ctx.actor else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let current_token = extract_bearer_token(&headers)
+        .filter(|t| t.starts_with(SESSION_TOKEN_PREFIX))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let current_hash = nyar_crypto::sha256_hex(current_token.as_bytes());
+    let revoked = state
+        .services
+        .auth_store
+        .revoke_other_sessions(user_id, &current_hash)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "revoked": revoked })))
+}
+
 async fn oidc_start(
     OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
@@ -609,6 +806,8 @@ async fn oidc_start(
 }
 
 async fn oidc_callback(
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
     Query(query): Query<OidcCallbackQuery>,
     State(state): State<AppState>,
 ) -> Result<Response, StatusCode> {
@@ -647,6 +846,17 @@ async fn oidc_callback(
     let now = Utc::now();
     let raw_token = nyar_crypto::generate_prefixed_token(SESSION_TOKEN_PREFIX);
     let expires_at = now + Duration::days(30);
+    let default_oidc_device = if desktop_port.is_some() {
+        Some("nyar Desktop (OIDC)")
+    } else {
+        Some("Web (OIDC)")
+    };
+    let meta = extract_session_meta(
+        peer,
+        &headers,
+        &state.services.rate_limiter,
+        default_oidc_device,
+    );
     state
         .services
         .auth_store
@@ -654,6 +864,11 @@ async fn oidc_callback(
             id: EntityId::now(),
             user_id: user.id,
             token_hash: nyar_crypto::sha256_hex(raw_token.as_bytes()),
+            device_name: meta.device_name,
+            user_agent: meta.user_agent,
+            ip_address: meta.ip_address,
+            location: meta.location,
+            last_seen_at: now,
             expires_at,
             revoked_at: None,
             created_at: now,
@@ -2809,5 +3024,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owner_del_ch.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn session_management_lists_metadata_and_revokes_devices() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        store.ensure_default_workspace().await.unwrap();
+        let limiter = Arc::new(AuthRateLimiter::new(AuthRateLimitConfig {
+            trust_proxy_headers: true,
+            ..Default::default()
+        }));
+        let services = ServerServices::from_store(store.clone())
+            .with_auth(Arc::new(DbAuthProvider::new(store.clone())))
+            .with_authorizer(Arc::new(DbAuthorizer::new(store)))
+            .with_rate_limiter(limiter);
+
+        let app = router(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        // 1. Register from Linux desktop behind proxy with geo header
+        let s1: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .header("x-forwarded-for", "198.51.100.10")
+            .header("x-geo-location", "DE / Frankfurt")
+            .header("user-agent", "nyar-cosmic/0.1")
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "password": "alice-strong-password",
+                "device_name": "nyar COSMIC · laptop"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 2. Second login from phone
+        let s2: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/login"))
+            .header("x-forwarded-for", "203.0.113.42")
+            .header("cf-ipcountry", "NL")
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "password": "alice-strong-password",
+                "device_name": "nyar iOS · iPhone"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 3. List sessions from s1 -> sees both, s1 is marked is_current
+        let sessions: Vec<SessionInfo> = http
+            .get(format!("http://{addr}/v1/auth/sessions"))
+            .bearer_auth(&s1.access_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sessions.len(), 2);
+        let current = sessions.iter().find(|s| s.is_current).unwrap();
+        assert_eq!(current.device_name.as_deref(), Some("nyar COSMIC · laptop"));
+        assert_eq!(current.ip_address.as_deref(), Some("198.51.100.10"));
+        assert_eq!(current.location.as_deref(), Some("DE / Frankfurt"));
+
+        let phone = sessions.iter().find(|s| !s.is_current).unwrap();
+        assert_eq!(phone.device_name.as_deref(), Some("nyar iOS · iPhone"));
+        assert_eq!(phone.location.as_deref(), Some("NL"));
+
+        // 4. Another user (bob) cannot revoke alice's phone session -> 404
+        let bob: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "bob",
+                "password": "bob-strong-password-1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bob_attempt = http
+            .delete(format!("http://{addr}/v1/auth/sessions/{}", phone.id))
+            .bearer_auth(&bob.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_attempt.status(), StatusCode::NOT_FOUND);
+
+        // 5. Alice revokes her phone session -> phone token stops working (401), laptop still works (200)
+        let revoke_phone = http
+            .delete(format!("http://{addr}/v1/auth/sessions/{}", phone.id))
+            .bearer_auth(&s1.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_phone.status(), StatusCode::NO_CONTENT);
+
+        let phone_me = http
+            .get(format!("http://{addr}/v1/auth/me"))
+            .bearer_auth(&s2.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(phone_me.status(), StatusCode::UNAUTHORIZED);
+
+        let laptop_me = http
+            .get(format!("http://{addr}/v1/auth/me"))
+            .bearer_auth(&s1.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(laptop_me.status(), StatusCode::OK);
     }
 }

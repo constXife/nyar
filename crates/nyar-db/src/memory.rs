@@ -809,6 +809,66 @@ impl AuthStore for InMemoryStore {
         Ok(())
     }
 
+    async fn list_user_sessions(&self, user_id: EntityId) -> Result<Vec<SessionRecord>, DbError> {
+        let now = Utc::now();
+        let mut list: Vec<SessionRecord> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| s.user_id == user_id && s.revoked_at.is_none() && s.expires_at > now)
+            .cloned()
+            .collect();
+        list.sort_by_key(|a| std::cmp::Reverse(a.last_seen_at));
+        Ok(list)
+    }
+
+    async fn revoke_session_by_id(
+        &self,
+        user_id: EntityId,
+        session_id: EntityId,
+    ) -> Result<bool, DbError> {
+        let mut guard = self.sessions.write().await;
+        for sess in guard.values_mut() {
+            if sess.user_id == user_id && sess.id == session_id && sess.revoked_at.is_none() {
+                sess.revoked_at = Some(Utc::now());
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn revoke_other_sessions(
+        &self,
+        user_id: EntityId,
+        keep_token_hash: &str,
+    ) -> Result<u64, DbError> {
+        let mut guard = self.sessions.write().await;
+        let now = Utc::now();
+        let mut count = 0u64;
+        for sess in guard.values_mut() {
+            if sess.user_id == user_id
+                && sess.token_hash != keep_token_hash
+                && sess.revoked_at.is_none()
+            {
+                sess.revoked_at = Some(now);
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    async fn touch_session_last_seen(
+        &self,
+        token_hash: &str,
+        seen_at: chrono::DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        if let Some(sess) = self.sessions.write().await.get_mut(token_hash) {
+            sess.last_seen_at = seen_at;
+        }
+        Ok(())
+    }
+
     async fn create_app_token(&self, token: AppTokenRecord) -> Result<(), DbError> {
         self.app_tokens
             .write()
