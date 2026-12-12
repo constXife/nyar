@@ -84,6 +84,7 @@ impl AppState {
                 self.cards_by_key
                     .insert(card.entity_key.clone(), CardEntry { card, attention });
             }
+            GatewayEvent::CardActionExecuted { .. } => {}
         }
     }
 

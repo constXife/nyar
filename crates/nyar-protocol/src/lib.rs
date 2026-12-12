@@ -4,4 +4,4 @@ pub mod webhook;
 
 pub use chat::{CreateChannelRequest, CreateWorkspaceRequest, SendMessageRequest};
 pub use gateway::{ClientFrame, GatewayEvent, ServerFrame};
-pub use webhook::UpsertCardRequest;
+pub use webhook::{CardActionCallback, ExecuteCardActionRequest, UpsertCardRequest};

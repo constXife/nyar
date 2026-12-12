@@ -1,3 +1,4 @@
+pub mod action;
 pub mod auth;
 pub mod blob;
 pub mod bus;
@@ -22,12 +23,13 @@ use nyar_db::{
 };
 use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
-    CreateChannelRequest, CreateWorkspaceRequest, GatewayEvent, SendMessageRequest,
-    UpsertCardRequest,
+    CardActionCallback, CreateChannelRequest, CreateWorkspaceRequest, ExecuteCardActionRequest,
+    GatewayEvent, SendMessageRequest, UpsertCardRequest,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::action::{ActionDispatcher, NoopActionDispatcher};
 use crate::auth::{AuthProvider, Authorizer, DefaultAuthorizer, DevAuthProvider};
 use crate::blob::{BlobError, BlobMeta, BlobStorage, InMemoryBlobStorage, LocalFsBlobStorage};
 use crate::bus::{EventBus, InMemoryEventBus, SequencedEvent};
@@ -60,6 +62,7 @@ pub struct ServerServices {
     pub auth: Arc<dyn AuthProvider>,
     pub authorizer: Arc<dyn Authorizer>,
     pub blobs: Arc<dyn BlobStorage>,
+    pub actions: Arc<dyn ActionDispatcher>,
 }
 
 impl ServerServices {
@@ -78,6 +81,7 @@ impl ServerServices {
             auth: Arc::new(DevAuthProvider),
             authorizer: Arc::new(DefaultAuthorizer),
             blobs: Arc::new(InMemoryBlobStorage::default()),
+            actions: Arc::new(NoopActionDispatcher),
         }
     }
 
@@ -110,6 +114,11 @@ impl ServerServices {
         self.blobs = blobs;
         self
     }
+
+    pub fn with_actions(mut self, actions: Arc<dyn ActionDispatcher>) -> Self {
+        self.actions = actions;
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -125,7 +134,7 @@ impl AppState {
         workspace_id: EntityId,
         required_perm: u64,
         channel_id: Option<EntityId>,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<nyar_core::AuthContext, StatusCode> {
         let ctx = self
             .services
             .auth
@@ -140,7 +149,7 @@ impl AppState {
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        Ok(())
+        Ok(ctx)
     }
 }
 
@@ -193,6 +202,10 @@ pub fn router(services: ServerServices) -> Router {
         .route(
             "/v1/workspaces/{workspace_id}/cards",
             get(list_cards).post(upsert_card),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/cards/{entity_key}/actions",
+            post(execute_card_action),
         )
         .route("/v1/workspaces/{workspace_id}/search", get(search_messages))
         .route("/v1/workspaces/{workspace_id}/blobs", post(upload_blob))
@@ -453,6 +466,82 @@ async fn upsert_card(
         card,
         attention: decision.attention,
     }))
+}
+
+async fn execute_card_action(
+    headers: HeaderMap,
+    Path((workspace_id, entity_key)): Path<(Uuid, String)>,
+    State(state): State<AppState>,
+    Json(req): Json<ExecuteCardActionRequest>,
+) -> Result<Json<CardActionCallback>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let card = state
+        .services
+        .cards
+        .get_card_by_key(ws_id, &entity_key)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let ctx = state
+        .authorize(
+            &headers,
+            ws_id,
+            Permissions::EXECUTE_CARD_ACTIONS,
+            Some(card.channel_id),
+        )
+        .await?;
+
+    if card.version != req.expected_version {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    if !card.actions.iter().any(|a| a.id == req.action_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let callback = CardActionCallback {
+        workspace_id: ws_id,
+        channel_id: card.channel_id,
+        entity_key: card.entity_key,
+        card_version: card.version,
+        action_id: req.action_id,
+        execution_id: req
+            .execution_id
+            .unwrap_or_else(|| EntityId::now().to_string()),
+        actor: ctx.actor,
+        executed_at: Utc::now(),
+    };
+
+    state
+        .services
+        .actions
+        .dispatch(&callback)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let payload = GatewayEvent::CardActionExecuted {
+        callback: callback.clone(),
+    };
+    if let Ok(payload_json) = serde_json::to_string(&payload)
+        && let Ok(rec) = state
+            .services
+            .events
+            .append_workspace_event(ws_id, "card_action_executed", payload_json)
+            .await
+    {
+        state
+            .services
+            .bus
+            .publish(SequencedEvent {
+                workspace_id: ws_id,
+                seq: rec.seq,
+                payload,
+            })
+            .await;
+    }
+
+    Ok(Json(callback))
 }
 
 async fn search_messages(
@@ -768,12 +857,85 @@ mod tests {
                 status: CardStatus::Running,
                 phases: vec![],
                 metrics: vec![],
-                actions: vec![],
+                actions: vec![nyar_core::CardAction {
+                    id: "rollback".into(),
+                    label: "Rollback".into(),
+                    require_confirm: true,
+                    required_role: None,
+                }],
                 pinned: false,
             })
             .send()
             .await
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn card_action_enforces_cas_version_and_emits_callback() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let ws_id = store.ensure_default_workspace().await.unwrap();
+        let ch_id = store.list_channels(ws_id).await.unwrap()[0].id;
+
+        let app = router(ServerServices::from_store(store));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        http.post(format!("http://{addr}/v1/workspaces/{ws_id}/cards"))
+            .json(&UpsertCardRequest {
+                entity_key: "home:kitchen:leak".into(),
+                channel_id: ch_id,
+                title: "Kitchen Leak Sensor".into(),
+                status: CardStatus::Failed,
+                phases: vec![],
+                metrics: vec![],
+                actions: vec![nyar_core::CardAction {
+                    id: "shutoff_valve".into(),
+                    label: "Shut Off Valve".into(),
+                    require_confirm: true,
+                    required_role: None,
+                }],
+                pinned: true,
+            })
+            .send()
+            .await
+            .unwrap();
+
+        // Stale expected_version -> 409 CONFLICT
+        let stale = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/cards/home:kitchen:leak/actions"
+            ))
+            .json(&ExecuteCardActionRequest {
+                action_id: "shutoff_valve".into(),
+                expected_version: 99,
+                execution_id: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+        // Matching expected_version -> 200 OK with CardActionCallback
+        let ok = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/cards/home:kitchen:leak/actions"
+            ))
+            .json(&ExecuteCardActionRequest {
+                action_id: "shutoff_valve".into(),
+                expected_version: 1,
+                execution_id: Some("exec-1".into()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let cb: CardActionCallback = ok.json().await.unwrap();
+        assert_eq!(cb.action_id, "shutoff_valve");
+        assert_eq!(cb.execution_id, "exec-1");
     }
 }

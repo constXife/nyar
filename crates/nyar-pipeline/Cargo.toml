@@ -10,7 +10,6 @@ chrono.workspace = true
 nyar-core.workspace = true
 nyar-db.workspace = true
 nyar-protocol.workspace = true
+serde.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true

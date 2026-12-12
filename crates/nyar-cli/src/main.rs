@@ -1,9 +1,12 @@
 use clap::{Parser, Subcommand};
 use nyar_client::NyarClient;
 use nyar_core::{
-    ActorRef, CardMetric, CardPhase, CardStatus, ChannelKind, EntityId, MessageContent, PhaseState,
+    ActorRef, CardAction, CardMetric, CardPhase, CardStatus, ChannelKind, EntityId, MessageContent,
+    PhaseState,
 };
-use nyar_protocol::{CreateChannelRequest, SendMessageRequest, UpsertCardRequest};
+use nyar_protocol::{
+    CreateChannelRequest, ExecuteCardActionRequest, SendMessageRequest, UpsertCardRequest,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "nyar", about = "Ops, CI/CD & admin CLI for nyar")]
@@ -59,6 +62,26 @@ enum Commands {
         query: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+    /// Execute a LiveCard action button with CAS version check.
+    CardAction {
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        expected_version: u64,
+    },
+    /// Push a smart-home / homelab device event (e.g. from Home Assistant or MQTT script).
+    HomeEvent {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "running")]
+        status: String,
+        #[arg(long, default_value = "general")]
+        channel: String,
     },
 }
 
@@ -130,6 +153,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ws_id = resolve_workspace(&client, cli.workspace.as_deref()).await?;
             let hits = client.search_messages(ws_id, &query, limit).await?;
             println!("{}", serde_json::to_string_pretty(&hits)?);
+        }
+        Commands::CardAction {
+            key,
+            action,
+            expected_version,
+        } => {
+            let ws_id = resolve_workspace(&client, cli.workspace.as_deref()).await?;
+            let cb = client
+                .execute_card_action(
+                    ws_id,
+                    &key,
+                    ExecuteCardActionRequest {
+                        action_id: action,
+                        expected_version,
+                        execution_id: None,
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&cb)?);
+        }
+        Commands::HomeEvent {
+            device,
+            title,
+            status,
+            channel,
+        } => {
+            let ws_id = resolve_workspace(&client, cli.workspace.as_deref()).await?;
+            let ch = resolve_channel(&client, ws_id, &channel).await?;
+            let status = parse_status(&status)?;
+            let req = UpsertCardRequest {
+                entity_key: format!("home:{device}"),
+                channel_id: ch.id,
+                title,
+                status,
+                phases: vec![],
+                metrics: vec![],
+                actions: vec![CardAction {
+                    id: "ack".into(),
+                    label: "Acknowledge".into(),
+                    require_confirm: false,
+                    required_role: None,
+                }],
+                pinned: matches!(status, CardStatus::Failed | CardStatus::Degraded),
+            };
+            let resp = client.upsert_card(ws_id, req).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
 

@@ -522,6 +522,7 @@ impl cosmic::Application for App {
                             GatewayEvent::CardUpserted { card, .. } => {
                                 let _ = cache.upsert_card(card);
                             }
+                            GatewayEvent::CardActionExecuted { .. } => {}
                         }
                     }
                     self.state.apply_gateway_event(event);

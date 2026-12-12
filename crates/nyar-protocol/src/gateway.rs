@@ -1,6 +1,8 @@
 use nyar_core::{AttentionLevel, EntityId, LiveCard, Message};
 use serde::{Deserialize, Serialize};
 
+use crate::CardActionCallback;
+
 /// Frames sent from client to the Gateway WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -52,5 +54,8 @@ pub enum GatewayEvent {
     CardUpserted {
         card: LiveCard,
         attention: AttentionLevel,
+    },
+    CardActionExecuted {
+        callback: CardActionCallback,
     },
 }

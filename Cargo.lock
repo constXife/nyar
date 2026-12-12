@@ -1328,6 +1328,7 @@ dependencies = [
  "nyar-core",
  "nyar-db",
  "nyar-protocol",
+ "serde",
  "thiserror",
  "tokio",
 ]
@@ -1336,6 +1337,7 @@ dependencies = [
 name = "nyar-protocol"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "nyar-core",
  "serde",
 ]

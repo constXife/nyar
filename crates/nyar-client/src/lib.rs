@@ -4,8 +4,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use nyar_core::{Channel, EntityId, LiveCard, Message, SearchHit, Workspace};
 use nyar_protocol::{
-    ClientFrame, CreateChannelRequest, CreateWorkspaceRequest, GatewayEvent, SendMessageRequest,
-    ServerFrame, UpsertCardRequest,
+    CardActionCallback, ClientFrame, CreateChannelRequest, CreateWorkspaceRequest,
+    ExecuteCardActionRequest, GatewayEvent, SendMessageRequest, ServerFrame, UpsertCardRequest,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -175,6 +175,25 @@ impl NyarClient {
             .http
             .post(format!(
                 "{}/v1/workspaces/{workspace_id}/cards",
+                self.base_url
+            ))
+            .json(&req)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn execute_card_action(
+        &self,
+        workspace_id: EntityId,
+        entity_key: &str,
+        req: ExecuteCardActionRequest,
+    ) -> Result<CardActionCallback, ClientError> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/v1/workspaces/{workspace_id}/cards/{entity_key}/actions",
                 self.base_url
             ))
             .json(&req)
