@@ -4,8 +4,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use chrono::Utc;
-use nyar_core::{ActorRef, AuthContext, EntityId, Permissions};
-use nyar_db::AuthStore;
+use nyar_core::{ActorRef, AuthContext, EntityId, Permissions, evaluate_rbac};
+use nyar_db::{AuthStore, RbacStore};
 use thiserror::Error;
 
 pub const SESSION_TOKEN_PREFIX: &str = "nyar_sess_";
@@ -240,5 +240,76 @@ impl Authorizer for DefaultAuthorizer {
         }
         let scopes = ctx.token_scopes.unwrap_or(Permissions::DEFAULT_MEMBER);
         (scopes & required_perm) == required_perm
+    }
+}
+
+/// Persistent RBAC + channel-override + App/STS capability authorizer backed by `RbacStore`.
+/// Fail-closed: users with no roles in a workspace are denied (`false`).
+#[derive(Clone)]
+pub struct DbAuthorizer {
+    rbac: Arc<dyn RbacStore>,
+}
+
+impl DbAuthorizer {
+    pub fn new(rbac: Arc<dyn RbacStore>) -> Self {
+        Self { rbac }
+    }
+}
+
+#[async_trait]
+impl Authorizer for DbAuthorizer {
+    async fn authorize(
+        &self,
+        ctx: &AuthContext,
+        workspace_id: EntityId,
+        required_perm: u64,
+        channel_id: Option<EntityId>,
+    ) -> bool {
+        match &ctx.actor {
+            ActorRef::App { .. } => {
+                DefaultAuthorizer
+                    .authorize(ctx, workspace_id, required_perm, channel_id)
+                    .await
+            }
+            ActorRef::User { id, .. } => {
+                let Ok(mut role_ids) = self.rbac.list_member_role_ids(workspace_id, *id).await
+                else {
+                    return false;
+                };
+                for extra in &ctx.role_ids {
+                    if !role_ids.contains(extra) {
+                        role_ids.push(*extra);
+                    }
+                }
+                if role_ids.is_empty() {
+                    return false;
+                }
+                let Ok(roles) = self.rbac.list_roles(workspace_id).await else {
+                    return false;
+                };
+                let overrides = match channel_id {
+                    Some(ch_id) => match self.rbac.list_channel_overrides(ch_id).await {
+                        Ok(ovs) => ovs,
+                        Err(_) => return false,
+                    },
+                    None => Vec::new(),
+                };
+                let effective = AuthContext {
+                    actor: ctx.actor.clone(),
+                    workspace_id: ctx.workspace_id,
+                    role_ids,
+                    token_scopes: ctx.token_scopes,
+                    allowed_channels: ctx.allowed_channels.clone(),
+                };
+                evaluate_rbac(
+                    &effective,
+                    workspace_id,
+                    &roles,
+                    &overrides,
+                    required_perm,
+                    channel_id,
+                )
+            }
+        }
     }
 }

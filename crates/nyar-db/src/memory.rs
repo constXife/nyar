@@ -1,22 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use nyar_core::{
-    ActorRef, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, EntityId, LiveCard, Message,
-    MessageContent, PhaseState, ReadCursor, SearchHit, User, Workspace, WorkspaceEventRecord,
+    ActorRef, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, ChannelOverride, EntityId,
+    LiveCard, Message, MessageContent, Permissions, PhaseState, ReadCursor, Role, SearchHit, User,
+    Workspace, WorkspaceEventRecord,
 };
 use tokio::sync::RwLock;
 
 use crate::traits::{
-    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, SearchStore,
-    SessionRecord, WorkspaceStore,
+    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, RbacStore,
+    SearchStore, SessionRecord, WorkspaceStore,
 };
 
 type MessageMap = HashMap<(EntityId, EntityId), Vec<Message>>;
 type CursorMap = HashMap<(EntityId, EntityId, EntityId), ReadCursor>;
 type IdentityMap = HashMap<(String, String, String), EntityId>;
+type MemberRoleMap = HashMap<(EntityId, EntityId), HashSet<EntityId>>;
+type OverrideMap = HashMap<(EntityId, EntityId), ChannelOverride>;
 
 /// Lightweight in-memory store for unit tests and local UX demo (`NYAR_DEMO=1`).
 #[derive(Debug, Clone)]
@@ -32,6 +35,10 @@ pub struct InMemoryStore {
     identities: Arc<RwLock<IdentityMap>>,
     sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
     app_tokens: Arc<RwLock<HashMap<String, AppTokenRecord>>>,
+    roles: Arc<RwLock<HashMap<(EntityId, String), Role>>>,
+    members: Arc<RwLock<HashSet<(EntityId, EntityId)>>>,
+    member_roles: Arc<RwLock<MemberRoleMap>>,
+    channel_overrides: Arc<RwLock<OverrideMap>>,
 }
 
 impl Default for InMemoryStore {
@@ -64,6 +71,10 @@ impl Default for InMemoryStore {
             identities: Arc::new(RwLock::new(HashMap::new())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             app_tokens: Arc::new(RwLock::new(HashMap::new())),
+            roles: Arc::new(RwLock::new(HashMap::new())),
+            members: Arc::new(RwLock::new(HashSet::new())),
+            member_roles: Arc::new(RwLock::new(HashMap::new())),
+            channel_overrides: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -307,6 +318,10 @@ impl InMemoryStore {
             identities: Arc::new(RwLock::new(HashMap::new())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             app_tokens: Arc::new(RwLock::new(HashMap::new())),
+            roles: Arc::new(RwLock::new(HashMap::new())),
+            members: Arc::new(RwLock::new(HashSet::new())),
+            member_roles: Arc::new(RwLock::new(HashMap::new())),
+            channel_overrides: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -701,5 +716,142 @@ impl AuthStore for InMemoryStore {
             }
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl RbacStore for InMemoryStore {
+    async fn upsert_role(&self, role: Role) -> Result<Role, DbError> {
+        let mut guard = self.roles.write().await;
+        let key = (role.workspace_id, role.name.clone());
+        let saved = match guard.get(&key) {
+            Some(existing) => Role {
+                id: existing.id,
+                ..role
+            },
+            None => role,
+        };
+        guard.insert(key, saved.clone());
+        Ok(saved)
+    }
+
+    async fn list_roles(&self, workspace_id: EntityId) -> Result<Vec<Role>, DbError> {
+        let mut roles: Vec<Role> = self
+            .roles
+            .read()
+            .await
+            .values()
+            .filter(|r| r.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        roles.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(roles)
+    }
+
+    async fn ensure_member(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+    ) -> Result<(), DbError> {
+        self.members.write().await.insert((workspace_id, user_id));
+        Ok(())
+    }
+
+    async fn count_members(&self, workspace_id: EntityId) -> Result<u64, DbError> {
+        let guard = self.members.read().await;
+        Ok(guard.iter().filter(|(ws, _)| *ws == workspace_id).count() as u64)
+    }
+
+    async fn assign_role(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+        role_id: EntityId,
+    ) -> Result<(), DbError> {
+        self.ensure_member(workspace_id, user_id).await?;
+        self.member_roles
+            .write()
+            .await
+            .entry((workspace_id, user_id))
+            .or_default()
+            .insert(role_id);
+        Ok(())
+    }
+
+    async fn revoke_role(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+        role_id: EntityId,
+    ) -> Result<(), DbError> {
+        if let Some(set) = self
+            .member_roles
+            .write()
+            .await
+            .get_mut(&(workspace_id, user_id))
+        {
+            set.remove(&role_id);
+        }
+        Ok(())
+    }
+
+    async fn list_member_role_ids(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+    ) -> Result<Vec<EntityId>, DbError> {
+        Ok(self
+            .member_roles
+            .read()
+            .await
+            .get(&(workspace_id, user_id))
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default())
+    }
+
+    async fn upsert_channel_override(&self, ov: ChannelOverride) -> Result<(), DbError> {
+        self.channel_overrides
+            .write()
+            .await
+            .insert((ov.channel_id, ov.role_id), ov);
+        Ok(())
+    }
+
+    async fn list_channel_overrides(
+        &self,
+        channel_id: EntityId,
+    ) -> Result<Vec<ChannelOverride>, DbError> {
+        Ok(self
+            .channel_overrides
+            .read()
+            .await
+            .values()
+            .filter(|ov| ov.channel_id == channel_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn ensure_default_roles(&self, workspace_id: EntityId) -> Result<(Role, Role), DbError> {
+        let owner = self
+            .upsert_role(Role {
+                id: EntityId::now(),
+                workspace_id,
+                name: "owner".to_string(),
+                permissions: Permissions::ADMIN,
+                mentionable: false,
+                external_id: None,
+            })
+            .await?;
+        let member = self
+            .upsert_role(Role {
+                id: EntityId::now(),
+                workspace_id,
+                name: "member".to_string(),
+                permissions: Permissions::DEFAULT_MEMBER,
+                mentionable: false,
+                external_id: None,
+            })
+            .await?;
+        Ok((owner, member))
     }
 }

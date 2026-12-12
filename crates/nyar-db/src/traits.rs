@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nyar_core::{
-    Channel, EntityId, LiveCard, Message, ReadCursor, SearchHit, User, Workspace,
-    WorkspaceEventRecord,
+    Channel, ChannelOverride, EntityId, LiveCard, Message, ReadCursor, Role, SearchHit, User,
+    Workspace, WorkspaceEventRecord,
 };
 use thiserror::Error;
 
@@ -165,4 +165,47 @@ pub trait AuthStore: Send + Sync {
         workspace_id: EntityId,
         token_id: EntityId,
     ) -> Result<(), DbError>;
+}
+
+#[async_trait]
+pub trait RbacStore: Send + Sync {
+    async fn upsert_role(&self, role: Role) -> Result<Role, DbError>;
+
+    async fn list_roles(&self, workspace_id: EntityId) -> Result<Vec<Role>, DbError>;
+
+    async fn ensure_member(&self, workspace_id: EntityId, user_id: EntityId)
+    -> Result<(), DbError>;
+
+    async fn count_members(&self, workspace_id: EntityId) -> Result<u64, DbError>;
+
+    async fn assign_role(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+        role_id: EntityId,
+    ) -> Result<(), DbError>;
+
+    async fn revoke_role(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+        role_id: EntityId,
+    ) -> Result<(), DbError>;
+
+    async fn list_member_role_ids(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+    ) -> Result<Vec<EntityId>, DbError>;
+
+    async fn upsert_channel_override(&self, ov: ChannelOverride) -> Result<(), DbError>;
+
+    async fn list_channel_overrides(
+        &self,
+        channel_id: EntityId,
+    ) -> Result<Vec<ChannelOverride>, DbError>;
+
+    /// Ensures default `owner` (`Permissions::ADMIN`) and `member` (`Permissions::DEFAULT_MEMBER`)
+    /// roles exist for a workspace, returning `(owner_role, member_role)`.
+    async fn ensure_default_roles(&self, workspace_id: EntityId) -> Result<(Role, Role), DbError>;
 }

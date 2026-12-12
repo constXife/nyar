@@ -17,12 +17,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use nyar_core::{
-    AttentionLevel, AuthContext, Channel, EntityId, LiveCard, Message, Permissions, SearchHit,
-    User, Workspace,
+    ActorRef, AttentionLevel, AuthContext, Channel, ChannelOverride, EntityId, LiveCard, Message,
+    Permissions, Role, SearchHit, User, Workspace,
 };
 use nyar_db::{
     AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, InMemoryStore,
-    SearchStore, SessionRecord, SqliteStore, WorkspaceStore,
+    RbacStore, SearchStore, SessionRecord, SqliteStore, WorkspaceStore,
 };
 use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
@@ -34,8 +34,8 @@ use uuid::Uuid;
 
 use crate::action::{ActionDispatcher, NoopActionDispatcher};
 use crate::auth::{
-    APP_TOKEN_PREFIX, AuthProvider, Authorizer, DbAuthProvider, DefaultAuthorizer, DevAuthProvider,
-    RegistrationPolicy, SESSION_TOKEN_PREFIX, extract_bearer_token,
+    APP_TOKEN_PREFIX, AuthProvider, Authorizer, DbAuthProvider, DbAuthorizer, DefaultAuthorizer,
+    DevAuthProvider, RegistrationPolicy, SESSION_TOKEN_PREFIX, extract_bearer_token,
 };
 use crate::blob::{BlobError, BlobMeta, BlobStorage, InMemoryBlobStorage, LocalFsBlobStorage};
 use crate::bus::{EventBus, InMemoryEventBus, SequencedEvent};
@@ -68,6 +68,7 @@ pub struct ServerServices {
     pub events: Arc<dyn EventLogStore>,
     pub search: Arc<dyn SearchStore>,
     pub auth_store: Arc<dyn AuthStore>,
+    pub rbac: Arc<dyn RbacStore>,
     pub bus: Arc<dyn EventBus>,
     pub triage: Arc<dyn TriageHook>,
     pub auth: Arc<dyn AuthProvider>,
@@ -88,6 +89,7 @@ impl ServerServices {
             + EventLogStore
             + SearchStore
             + AuthStore
+            + RbacStore
             + 'static,
     {
         Self {
@@ -96,7 +98,8 @@ impl ServerServices {
             cards: store.clone(),
             events: store.clone(),
             search: store.clone(),
-            auth_store: store,
+            auth_store: store.clone(),
+            rbac: store,
             bus: Arc::new(InMemoryEventBus::default()),
             triage: Arc::new(DefaultTriageHook),
             auth: Arc::new(DevAuthProvider),
@@ -261,6 +264,29 @@ fn is_valid_handle(handle: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+#[derive(Serialize, Deserialize)]
+struct AuthProvidersResponse {
+    local: bool,
+    registration: String,
+    oidc_provider_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpsertRoleRequest {
+    name: String,
+    permissions: u64,
+    #[serde(default)]
+    mentionable: bool,
+    #[serde(default)]
+    external_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpsertChannelOverrideRequest {
+    allow: u64,
+    deny: u64,
+}
+
 #[derive(Deserialize)]
 struct OidcCallbackQuery {
     code: String,
@@ -281,6 +307,7 @@ pub fn router(services: ServerServices) -> Router {
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/auth/providers", get(auth_providers))
         .route("/v1/auth/register", post(register_local))
         .route("/v1/auth/login", post(login_local))
         .route("/v1/auth/logout", post(logout_session))
@@ -291,6 +318,18 @@ pub fn router(services: ServerServices) -> Router {
         .route(
             "/v1/workspaces",
             get(list_workspaces).post(create_workspace),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/roles",
+            get(list_roles).post(upsert_role),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/members/{user_id}/roles/{role_id}",
+            post(assign_member_role).delete(revoke_member_role),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/channels/{channel_id}/overrides/{role_id}",
+            axum::routing::put(upsert_channel_override),
         )
         .route(
             "/v1/workspaces/{workspace_id}/app-tokens",
@@ -323,6 +362,48 @@ pub fn router(services: ServerServices) -> Router {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+async fn auth_providers(State(state): State<AppState>) -> Json<AuthProvidersResponse> {
+    let registration = match &state.services.registration_policy {
+        RegistrationPolicy::Open => "open",
+        RegistrationPolicy::InviteOnly { .. } => "invite_only",
+        RegistrationPolicy::Disabled => "disabled",
+    }
+    .to_string();
+    Json(AuthProvidersResponse {
+        local: true,
+        registration,
+        oidc_provider_id: state
+            .services
+            .oidc
+            .as_ref()
+            .map(|o| o.provider_id().to_string()),
+    })
+}
+
+async fn ensure_default_workspace_membership(services: &ServerServices, user_id: EntityId) {
+    let Ok(workspaces) = services.workspaces.list_workspaces().await else {
+        return;
+    };
+    let Some(ws) = workspaces.first() else {
+        return;
+    };
+    if let Ok(existing) = services.rbac.list_member_role_ids(ws.id, user_id).await
+        && !existing.is_empty()
+    {
+        return;
+    }
+    let Ok((owner_role, member_role)) = services.rbac.ensure_default_roles(ws.id).await else {
+        return;
+    };
+    let is_first_member = services.rbac.count_members(ws.id).await.unwrap_or(1) == 0;
+    let role_id = if is_first_member {
+        owner_role.id
+    } else {
+        member_role.id
+    };
+    let _ = services.rbac.assign_role(ws.id, user_id, role_id).await;
 }
 
 async fn register_local(
@@ -372,6 +453,8 @@ async fn register_local(
             DbError::Conflict(_) => StatusCode::CONFLICT.into_response(),
             _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         })?;
+
+    ensure_default_workspace_membership(&state.services, saved_user.id).await;
 
     let raw_token = nyar_crypto::generate_prefixed_token(SESSION_TOKEN_PREFIX);
     let expires_at = now + Duration::days(30);
@@ -535,6 +618,8 @@ async fn oidc_callback(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    ensure_default_workspace_membership(&state.services, user.id).await;
+
     let now = Utc::now();
     let raw_token = nyar_crypto::generate_prefixed_token(SESSION_TOKEN_PREFIX);
     let expires_at = now + Duration::days(30);
@@ -627,19 +712,30 @@ async fn list_workspaces(
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Workspace>>, StatusCode> {
-    let _ = state
+    let ctx = state
         .services
         .auth
         .authenticate(&headers)
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    state
+    let all = state
         .services
         .workspaces
         .list_workspaces()
         .await
-        .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut visible = Vec::with_capacity(all.len());
+    for ws in all {
+        if state
+            .services
+            .authorizer
+            .authorize(&ctx, ws.id, Permissions::VIEW_CHANNEL, None)
+            .await
+        {
+            visible.push(ws);
+        }
+    }
+    Ok(Json(visible))
 }
 
 async fn create_workspace(
@@ -647,7 +743,7 @@ async fn create_workspace(
     State(state): State<AppState>,
     Json(req): Json<CreateWorkspaceRequest>,
 ) -> Result<(StatusCode, Json<Workspace>), StatusCode> {
-    let _ = state
+    let ctx = state
         .services
         .auth
         .authenticate(&headers)
@@ -659,16 +755,160 @@ async fn create_workspace(
         name: req.name,
         created_at: Utc::now(),
     };
-    state
+    let saved = state
         .services
         .workspaces
         .create_workspace(ws)
         .await
-        .map(|w| (StatusCode::CREATED, Json(w)))
         .map_err(|err| match err {
             DbError::Conflict(_) => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
+    if let Ok((owner_role, _)) = state.services.rbac.ensure_default_roles(saved.id).await
+        && let ActorRef::User { id, .. } = ctx.actor
+        && state
+            .services
+            .auth_store
+            .get_user_by_id(id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        let _ = state
+            .services
+            .rbac
+            .assign_role(saved.id, id, owner_role.id)
+            .await;
+    }
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn list_roles(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Role>>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
+    state
+        .services
+        .rbac
+        .list_roles(ws_id)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn upsert_role(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+    Json(req): Json<UpsertRoleRequest>,
+) -> Result<(StatusCode, Json<Role>), StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::MANAGE_ROLES, None)
+        .await?;
+    let role = Role {
+        id: EntityId::now(),
+        workspace_id: ws_id,
+        name: req.name.trim().to_string(),
+        permissions: req.permissions,
+        mentionable: req.mentionable,
+        external_id: req.external_id,
+    };
+    if role.name.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state
+        .services
+        .rbac
+        .upsert_role(role)
+        .await
+        .map(|saved| (StatusCode::CREATED, Json(saved)))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn assign_member_role(
+    headers: HeaderMap,
+    Path((workspace_id, user_id, role_id)): Path<(Uuid, Uuid, Uuid)>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::MANAGE_ROLES, None)
+        .await?;
+    state
+        .services
+        .rbac
+        .assign_role(
+            ws_id,
+            EntityId::from_uuid(user_id),
+            EntityId::from_uuid(role_id),
+        )
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn revoke_member_role(
+    headers: HeaderMap,
+    Path((workspace_id, user_id, role_id)): Path<(Uuid, Uuid, Uuid)>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::MANAGE_ROLES, None)
+        .await?;
+    state
+        .services
+        .rbac
+        .revoke_role(
+            ws_id,
+            EntityId::from_uuid(user_id),
+            EntityId::from_uuid(role_id),
+        )
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn upsert_channel_override(
+    headers: HeaderMap,
+    Path((workspace_id, channel_id, role_id)): Path<(Uuid, Uuid, Uuid)>,
+    State(state): State<AppState>,
+    Json(req): Json<UpsertChannelOverrideRequest>,
+) -> Result<StatusCode, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::MANAGE_ROLES, None)
+        .await?;
+    let ch_id = EntityId::from_uuid(channel_id);
+    if state
+        .services
+        .chat
+        .get_channel(ws_id, ch_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .is_none()
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    state
+        .services
+        .rbac
+        .upsert_channel_override(ChannelOverride {
+            channel_id: ch_id,
+            role_id: EntityId::from_uuid(role_id),
+            allow: req.allow,
+            deny: req.deny,
         })
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn list_channels(
@@ -1037,7 +1277,9 @@ pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
                 AuthRateLimitConfig::from_env(),
             )));
         if !use_dev_auth {
-            services = services.with_auth(Arc::new(DbAuthProvider::new(store)));
+            services = services
+                .with_auth(Arc::new(DbAuthProvider::new(store.clone())))
+                .with_authorizer(Arc::new(DbAuthorizer::new(store)));
         }
         if let Some(oidc_cfg) = OidcConfig::from_env() {
             tracing::info!(provider = %oidc_cfg.provider_id, issuer = %oidc_cfg.issuer_url, "enabled OIDC login adapter");
@@ -1887,5 +2129,155 @@ mod tests {
                 .headers()
                 .contains_key(axum::http::header::RETRY_AFTER)
         );
+    }
+
+    #[tokio::test]
+    async fn db_authorizer_enforces_roles_and_channel_overrides() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let ws_id = store.ensure_default_workspace().await.unwrap();
+        let channels = store.list_channels(ws_id).await.unwrap();
+        let general_id = channels[0].id;
+
+        let services = ServerServices::from_store(store.clone())
+            .with_auth(Arc::new(DbAuthProvider::new(store.clone())))
+            .with_authorizer(Arc::new(DbAuthorizer::new(store)));
+
+        let app = router(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        // 1. First user becomes owner (ADMIN) of the default workspace automatically.
+        let owner: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "owner",
+                "password": "owner-strong-password"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 2. Second user becomes member (DEFAULT_MEMBER: can send, cannot MANAGE_ROLES).
+        let member: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "member",
+                "password": "member-strong-password"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Member cannot create roles -> 403
+        let member_role_attempt = http
+            .post(format!("http://{addr}/v1/workspaces/{ws_id}/roles"))
+            .bearer_auth(&member.access_token)
+            .json(&serde_json::json!({
+                "name": "rogue",
+                "permissions": Permissions::ADMIN
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_role_attempt.status(), StatusCode::FORBIDDEN);
+
+        // Member can send in #general initially -> 201
+        let send_ok = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/messages"
+            ))
+            .bearer_auth(&member.access_token)
+            .json(&SendMessageRequest {
+                author: ActorRef::ephemeral_user("member"),
+                content: MessageContent::plaintext("hello before mute"),
+                thread_id: None,
+                client_nonce: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(send_ok.status(), StatusCode::CREATED);
+
+        // 3. Owner lists roles and applies a channel override denying SEND_MESSAGES to `member`
+        let roles: Vec<Role> = http
+            .get(format!("http://{addr}/v1/workspaces/{ws_id}/roles"))
+            .bearer_auth(&owner.access_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let member_role = roles.iter().find(|r| r.name == "member").unwrap();
+
+        let ov_resp = http
+            .put(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/overrides/{}",
+                member_role.id
+            ))
+            .bearer_auth(&owner.access_token)
+            .json(&serde_json::json!({
+                "allow": 0,
+                "deny": Permissions::SEND_MESSAGES
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ov_resp.status(), StatusCode::NO_CONTENT);
+
+        // 4. Member is now blocked from sending in #general (403) while still able to read (200)
+        let send_denied = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/messages"
+            ))
+            .bearer_auth(&member.access_token)
+            .json(&SendMessageRequest {
+                author: ActorRef::ephemeral_user("member"),
+                content: MessageContent::plaintext("should be denied"),
+                thread_id: None,
+                client_nonce: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(send_denied.status(), StatusCode::FORBIDDEN);
+
+        let read_ok = http
+            .get(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/messages"
+            ))
+            .bearer_auth(&member.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_ok.status(), StatusCode::OK);
+
+        // 5. Owner (ADMIN) bypasses channel deny and can still send -> 201
+        let owner_send = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/messages"
+            ))
+            .bearer_auth(&owner.access_token)
+            .json(&SendMessageRequest {
+                author: ActorRef::ephemeral_user("owner"),
+                content: MessageContent::plaintext("admin announcement"),
+                thread_id: None,
+                client_nonce: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_send.status(), StatusCode::CREATED);
     }
 }

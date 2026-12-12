@@ -2,19 +2,27 @@ use std::path::PathBuf;
 
 use cosmic::iced::widget::text_editor;
 use cosmic::iced::window;
-use nyar_client::GatewayUpdate;
+use nyar_client::{AuthProvidersInfo, AuthSessionResponse, GatewayUpdate};
 use nyar_core::{Channel, EntityId, LiveCard, Message as ChatMessage};
 
 #[derive(Clone, Debug)]
 pub struct Flags {
     pub server_url: String,
     pub username: String,
+    pub token: Option<String>,
+    pub force_login: bool,
     pub screenshot_path: Option<PathBuf>,
     pub initial_thread_key: Option<String>,
     pub initial_profile: Option<String>,
     pub initial_draft: String,
     pub open_demo_context_menu: bool,
     pub open_demo_profile_menu: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    Login,
+    Register,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +123,21 @@ pub enum MenuAnchor {
 #[derive(Debug, Clone)]
 #[allow(clippy::enum_variant_names)]
 pub enum Message {
+    AuthRequired,
+    AuthProvidersLoaded(AuthProvidersInfo),
+    AuthModeChanged(AuthMode),
+    AuthServerUrlChanged(String),
+    AuthHandleChanged(String),
+    AuthDisplayNameChanged(String),
+    AuthPasswordChanged(String),
+    AuthInviteCodeChanged(String),
+    AuthTokenPasteChanged(String),
+    AuthSubmit,
+    AuthStartOidc,
+    AuthOidcUrlReady(Result<String, String>),
+    AuthApplyPastedToken,
+    AuthSucceeded(AuthSessionResponse),
+    AuthFailed(String),
     Bootstrapped {
         channels: Vec<Channel>,
         cards: Vec<LiveCard>,

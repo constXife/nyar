@@ -1282,10 +1282,12 @@ dependencies = [
 name = "nyar-client"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "futures-util",
  "nyar-core",
  "nyar-protocol",
  "reqwest",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

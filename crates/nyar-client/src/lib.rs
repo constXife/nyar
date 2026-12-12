@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
-use nyar_core::{Channel, EntityId, LiveCard, Message, SearchHit, Workspace};
+use nyar_core::{Channel, EntityId, LiveCard, Message, SearchHit, User, Workspace};
 use nyar_protocol::{
     CardActionCallback, ClientFrame, CreateChannelRequest, CreateWorkspaceRequest,
     ExecuteCardActionRequest, GatewayEvent, SendMessageRequest, ServerFrame, UpsertCardRequest,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
@@ -19,6 +21,36 @@ pub enum ClientError {
     Http(#[from] reqwest::Error),
     #[error("not found: {0}")]
     NotFound(String),
+}
+
+impl ClientError {
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Http(err) if err.status() == Some(reqwest::StatusCode::UNAUTHORIZED))
+    }
+
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::Http(err) if err.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthProvidersInfo {
+    pub local: bool,
+    pub registration: String,
+    pub oidc_provider_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthSessionResponse {
+    pub user: User,
+    pub access_token: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcStartInfo {
+    pub authorize_url: String,
+    pub state: String,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +98,79 @@ impl NyarClient {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    pub async fn auth_providers(&self) -> Result<AuthProvidersInfo, ClientError> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/auth/providers", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn login_local(
+        &self,
+        handle: &str,
+        password: &str,
+    ) -> Result<AuthSessionResponse, ClientError> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/auth/login", self.base_url))
+            .json(&serde_json::json!({
+                "handle": handle,
+                "password": password,
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn register_local(
+        &self,
+        handle: &str,
+        display_name: Option<&str>,
+        password: &str,
+        invite_code: Option<&str>,
+    ) -> Result<AuthSessionResponse, ClientError> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/auth/register", self.base_url))
+            .json(&serde_json::json!({
+                "handle": handle,
+                "display_name": display_name,
+                "password": password,
+                "invite_code": invite_code,
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn oidc_start(&self) -> Result<OidcStartInfo, ClientError> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/auth/oidc/start", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn logout(&self) -> Result<(), ClientError> {
+        let _ = self
+            .auth(self.http.post(format!("{}/v1/auth/logout", self.base_url)))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 
     pub fn gateway_ws_url(&self) -> String {

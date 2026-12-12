@@ -26,11 +26,12 @@ use nyar_protocol::{GatewayEvent, SendMessageRequest};
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
 use crate::message::{
-    CenterView, ComposerPopover, Flags, MenuAnchor, Message, RailTab, RightView, WorkspaceProfile,
-    default_workspaces,
+    AuthMode, CenterView, ComposerPopover, Flags, MenuAnchor, Message, RailTab, RightView,
+    WorkspaceProfile, default_workspaces,
 };
 use crate::widgets::composer::{active_mention_query, view_composer};
 use crate::widgets::live_card::{view_compact_card_chip, view_full_live_card};
+use crate::widgets::login::{LoginFormState, view_login_screen};
 use crate::widgets::message::view_message_row;
 use crate::widgets::panels::{view_right_panel, view_sidebar, view_workspace_rail};
 use crate::widgets::resize::{
@@ -57,6 +58,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let username = std::env::var("NYAR_USER")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "alice".into());
+    let token = std::env::var("NYAR_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let force_login = std::env::var("NYAR_LOGIN").as_deref() == Ok("1");
     let screenshot_path = std::env::var("NYAR_SCREENSHOT").ok().map(PathBuf::from);
     let initial_thread_key = std::env::var("NYAR_THREAD_KEY").ok();
     let initial_profile = std::env::var("NYAR_PROFILE").ok();
@@ -69,6 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Flags {
             server_url,
             username,
+            token,
+            force_login,
             screenshot_path,
             initial_thread_key,
             initial_profile,
@@ -83,6 +91,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 struct App {
     core: Core,
     client: NyarClient,
+    show_login: bool,
+    login_form: LoginFormState,
     local_cache: Option<WorkspaceLocalCache>,
     state: AppState,
     center_view: CenterView,
@@ -123,8 +133,12 @@ impl cosmic::Application for App {
     }
 
     fn init(core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
-        let client = NyarClient::new(&flags.server_url);
+        let mut client = NyarClient::new(&flags.server_url);
+        if let Some(ref tok) = flags.token {
+            client = client.with_token(tok.clone());
+        }
         let state = AppState::new(&flags.server_url, &flags.username);
+        let login_form = LoginFormState::new(flags.server_url.clone(), flags.username.clone());
 
         let center_view = match flags.initial_thread_key {
             Some(key) => CenterView::Thread {
@@ -138,55 +152,18 @@ impl cosmic::Application for App {
             None => RightView::Hidden,
         };
 
-        let bootstrap_client = client.clone();
-        let bootstrap_task = Task::perform(
-            async move {
-                let workspaces = bootstrap_client
-                    .list_workspaces()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let Some(ws) = workspaces.first() else {
-                    return Err("no workspaces on server".to_string());
-                };
-                let channels = bootstrap_client
-                    .list_channels(ws.id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let cards = bootstrap_client
-                    .list_cards(ws.id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>((channels, cards))
-            },
-            |res| match res {
-                Ok((channels, cards)) => {
-                    cosmic::Action::App(Message::Bootstrapped { channels, cards })
-                }
-                Err(err) => cosmic::Action::App(Message::Error(err)),
-            },
-        );
-
-        let gw_client = client.clone();
-        let gateway_task = Task::stream(stream::channel(32, async move |mut output| {
-            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-            tokio::spawn(async move {
-                gw_client.run_gateway_loop(tx).await;
-            });
-            while let Some(update) = rx.recv().await {
-                if output
-                    .send(cosmic::Action::App(Message::Gateway(update)))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
+        let initial_task = if flags.force_login {
+            fetch_providers_task(client.clone())
+        } else {
+            Task::batch([bootstrap_task(client.clone()), gateway_task(client.clone())])
+        };
 
         (
             Self {
                 core,
                 client,
+                show_login: flags.force_login,
+                login_form,
                 local_cache: None,
                 state,
                 center_view,
@@ -210,12 +187,155 @@ impl cosmic::Application for App {
                 screenshot_path: flags.screenshot_path,
                 screenshot_requested: false,
             },
-            Task::batch([bootstrap_task, gateway_task]),
+            initial_task,
         )
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
+            Message::AuthRequired => {
+                self.show_login = true;
+                self.login_form.submitting = false;
+                return fetch_providers_task(self.client.clone());
+            }
+            Message::AuthProvidersLoaded(info) => {
+                self.login_form.providers = Some(info);
+                if self.show_login && self.screenshot_path.is_some() && !self.screenshot_requested {
+                    self.screenshot_requested = true;
+                    return Task::perform(
+                        async {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        },
+                        |()| cosmic::Action::App(Message::CaptureScreenshot),
+                    );
+                }
+            }
+            Message::AuthModeChanged(mode) => {
+                self.login_form.mode = mode;
+                self.login_form.error = None;
+            }
+            Message::AuthServerUrlChanged(url) => {
+                self.login_form.server_url = url;
+            }
+            Message::AuthHandleChanged(handle) => {
+                self.login_form.handle = handle;
+            }
+            Message::AuthDisplayNameChanged(name) => {
+                self.login_form.display_name = name;
+            }
+            Message::AuthPasswordChanged(pw) => {
+                self.login_form.password = pw;
+            }
+            Message::AuthInviteCodeChanged(code) => {
+                self.login_form.invite_code = code;
+            }
+            Message::AuthTokenPasteChanged(tok) => {
+                self.login_form.token_paste = tok;
+            }
+            Message::AuthSubmit => {
+                if self.login_form.submitting {
+                    return Task::none();
+                }
+                let server_url = self.login_form.server_url.trim().to_string();
+                let handle = self.login_form.handle.trim().to_string();
+                let password = self.login_form.password.clone();
+                if server_url.is_empty() || handle.is_empty() || password.is_empty() {
+                    self.login_form.error =
+                        Some("Server URL, handle, and password are required.".into());
+                    return Task::none();
+                }
+                self.login_form.submitting = true;
+                self.login_form.error = None;
+                let client = NyarClient::new(&server_url);
+                let mode = self.login_form.mode;
+                let display_name = self.login_form.display_name.trim().to_string();
+                let invite_code = self.login_form.invite_code.trim().to_string();
+                return Task::perform(
+                    async move {
+                        let res = match mode {
+                            AuthMode::Login => client.login_local(&handle, &password).await,
+                            AuthMode::Register => {
+                                client
+                                    .register_local(
+                                        &handle,
+                                        (!display_name.is_empty()).then_some(display_name.as_str()),
+                                        &password,
+                                        (!invite_code.is_empty()).then_some(invite_code.as_str()),
+                                    )
+                                    .await
+                            }
+                        };
+                        res.map_err(|err| {
+                            if err.is_rate_limited() {
+                                "Too many attempts. Please wait a moment and try again.".to_string()
+                            } else if err.is_unauthorized() {
+                                "Invalid handle or password.".to_string()
+                            } else {
+                                err.to_string()
+                            }
+                        })
+                    },
+                    |res| match res {
+                        Ok(session) => cosmic::Action::App(Message::AuthSucceeded(session)),
+                        Err(err) => cosmic::Action::App(Message::AuthFailed(err)),
+                    },
+                );
+            }
+            Message::AuthStartOidc => {
+                let server_url = self.login_form.server_url.trim().to_string();
+                let client = NyarClient::new(&server_url);
+                self.login_form.error = None;
+                return Task::perform(
+                    async move {
+                        client
+                            .oidc_start()
+                            .await
+                            .map(|info| info.authorize_url)
+                            .map_err(|e| e.to_string())
+                    },
+                    |res| cosmic::Action::App(Message::AuthOidcUrlReady(res)),
+                );
+            }
+            Message::AuthOidcUrlReady(Ok(url)) => {
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                self.login_form.oidc_pending_url = Some(url);
+            }
+            Message::AuthOidcUrlReady(Err(err)) => {
+                self.login_form.error = Some(format!("OIDC start failed: {err}"));
+            }
+            Message::AuthApplyPastedToken => {
+                let tok = self.login_form.token_paste.trim().to_string();
+                if tok.is_empty() {
+                    self.login_form.error = Some("Paste a valid nyar_sess_ token.".into());
+                    return Task::none();
+                }
+                let server_url = self.login_form.server_url.trim().to_string();
+                self.client = NyarClient::new(&server_url).with_token(tok);
+                self.show_login = false;
+                self.login_form.error = None;
+                self.login_form.token_paste.clear();
+                return Task::batch([
+                    bootstrap_task(self.client.clone()),
+                    gateway_task(self.client.clone()),
+                ]);
+            }
+            Message::AuthSucceeded(session) => {
+                let server_url = self.login_form.server_url.trim().to_string();
+                self.client = NyarClient::new(&server_url).with_token(session.access_token);
+                self.state.username = session.user.handle;
+                self.show_login = false;
+                self.login_form.submitting = false;
+                self.login_form.password.clear();
+                self.login_form.error = None;
+                return Task::batch([
+                    bootstrap_task(self.client.clone()),
+                    gateway_task(self.client.clone()),
+                ]);
+            }
+            Message::AuthFailed(err) => {
+                self.login_form.submitting = false;
+                self.login_form.error = Some(err);
+            }
             Message::Bootstrapped { channels, cards } => {
                 self.last_error = None;
                 if let Some(first_ch) = channels.first() {
@@ -555,6 +675,10 @@ impl cosmic::Application for App {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
+        if self.show_login {
+            return view_login_screen(&self.login_form);
+        }
+
         let active_ws = self
             .workspaces
             .get(self.active_workspace_idx)
@@ -992,6 +1116,75 @@ impl App {
         .padding([0, 18])
         .into()
     }
+}
+
+fn bootstrap_task(client: NyarClient) -> Task<Message> {
+    enum BootstrapErr {
+        Unauthorized,
+        Other(String),
+    }
+    Task::perform(
+        async move {
+            let workspaces = client.list_workspaces().await.map_err(|e| {
+                if e.is_unauthorized() {
+                    BootstrapErr::Unauthorized
+                } else {
+                    BootstrapErr::Other(e.to_string())
+                }
+            })?;
+            let Some(ws) = workspaces.first() else {
+                return Err(BootstrapErr::Other("no workspaces on server".to_string()));
+            };
+            let channels = client
+                .list_channels(ws.id)
+                .await
+                .map_err(|e| BootstrapErr::Other(e.to_string()))?;
+            let cards = client
+                .list_cards(ws.id)
+                .await
+                .map_err(|e| BootstrapErr::Other(e.to_string()))?;
+            Ok::<_, BootstrapErr>((channels, cards))
+        },
+        |res| match res {
+            Ok((channels, cards)) => cosmic::Action::App(Message::Bootstrapped { channels, cards }),
+            Err(BootstrapErr::Unauthorized) => cosmic::Action::App(Message::AuthRequired),
+            Err(BootstrapErr::Other(err)) => cosmic::Action::App(Message::Error(err)),
+        },
+    )
+}
+
+fn gateway_task(client: NyarClient) -> Task<Message> {
+    Task::stream(stream::channel(32, async move |mut output| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        tokio::spawn(async move {
+            client.run_gateway_loop(tx).await;
+        });
+        while let Some(update) = rx.recv().await {
+            if output
+                .send(cosmic::Action::App(Message::Gateway(update)))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }))
+}
+
+fn fetch_providers_task(client: NyarClient) -> Task<Message> {
+    Task::perform(
+        async move { client.auth_providers().await.ok() },
+        |res| match res {
+            Some(info) => cosmic::Action::App(Message::AuthProvidersLoaded(info)),
+            None => cosmic::Action::App(Message::AuthProvidersLoaded(
+                nyar_client::AuthProvidersInfo {
+                    local: true,
+                    registration: "open".to_string(),
+                    oidc_provider_id: None,
+                },
+            )),
+        },
+    )
 }
 
 fn save_screenshot_png(

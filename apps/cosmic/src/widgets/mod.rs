@@ -1,5 +1,6 @@
 pub mod composer;
 pub mod live_card;
+pub mod login;
 pub mod message;
 pub mod panels;
 pub mod popup;

@@ -3,16 +3,16 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nyar_core::{
-    ActorRef, CardAction, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, EntityId,
-    LiveCard, Message, MessageContent, ReadCursor, SearchHit, User, Workspace,
-    WorkspaceEventRecord,
+    ActorRef, CardAction, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, ChannelOverride,
+    EntityId, LiveCard, Message, MessageContent, Permissions, ReadCursor, Role, SearchHit, User,
+    Workspace, WorkspaceEventRecord,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
 use crate::traits::{
-    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, SearchStore,
-    SessionRecord, WorkspaceStore,
+    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, RbacStore,
+    SearchStore, SessionRecord, WorkspaceStore,
 };
 
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
@@ -1080,5 +1080,226 @@ impl AuthStore for SqliteStore {
             .await
             .map_err(map_sqlx)?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl RbacStore for SqliteStore {
+    async fn upsert_role(&self, role: Role) -> Result<Role, DbError> {
+        sqlx::query(
+            "INSERT INTO roles (id, workspace_id, name, permissions, mentionable, external_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(workspace_id, name) DO UPDATE SET
+               permissions = excluded.permissions,
+               mentionable = excluded.mentionable,
+               external_id = excluded.external_id",
+        )
+        .bind(role.id.to_string())
+        .bind(role.workspace_id.to_string())
+        .bind(&role.name)
+        .bind(role.permissions as i64)
+        .bind(if role.mentionable { 1i64 } else { 0i64 })
+        .bind(&role.external_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        let row = sqlx::query(
+            "SELECT id, workspace_id, name, permissions, mentionable, external_id
+             FROM roles WHERE workspace_id = ?1 AND name = ?2",
+        )
+        .bind(role.workspace_id.to_string())
+        .bind(&role.name)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        Ok(Role {
+            id: parse_id(&row.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+            workspace_id: parse_id(&row.try_get::<String, _>("workspace_id").map_err(map_sqlx)?)?,
+            name: row.try_get("name").map_err(map_sqlx)?,
+            permissions: row.try_get::<i64, _>("permissions").map_err(map_sqlx)? as u64,
+            mentionable: row.try_get::<i64, _>("mentionable").map_err(map_sqlx)? != 0,
+            external_id: row.try_get("external_id").map_err(map_sqlx)?,
+        })
+    }
+
+    async fn list_roles(&self, workspace_id: EntityId) -> Result<Vec<Role>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, permissions, mentionable, external_id
+             FROM roles WHERE workspace_id = ?1 ORDER BY name ASC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.into_iter()
+            .map(|row| {
+                Ok(Role {
+                    id: parse_id(&row.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                    workspace_id: parse_id(
+                        &row.try_get::<String, _>("workspace_id").map_err(map_sqlx)?,
+                    )?,
+                    name: row.try_get("name").map_err(map_sqlx)?,
+                    permissions: row.try_get::<i64, _>("permissions").map_err(map_sqlx)? as u64,
+                    mentionable: row.try_get::<i64, _>("mentionable").map_err(map_sqlx)? != 0,
+                    external_id: row.try_get("external_id").map_err(map_sqlx)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn ensure_member(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, status, external_id, joined_at)
+             VALUES (?1, ?2, 'active', NULL, ?3)",
+        )
+        .bind(workspace_id.to_string())
+        .bind(user_id.to_string())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn count_members(&self, workspace_id: EntityId) -> Result<u64, DbError> {
+        let row =
+            sqlx::query("SELECT COUNT(*) AS cnt FROM workspace_members WHERE workspace_id = ?1")
+                .bind(workspace_id.to_string())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_sqlx)?;
+        Ok(row.try_get::<i64, _>("cnt").map_err(map_sqlx)? as u64)
+    }
+
+    async fn assign_role(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+        role_id: EntityId,
+    ) -> Result<(), DbError> {
+        self.ensure_member(workspace_id, user_id).await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO member_roles (workspace_id, user_id, role_id)
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(workspace_id.to_string())
+        .bind(user_id.to_string())
+        .bind(role_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn revoke_role(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+        role_id: EntityId,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "DELETE FROM member_roles WHERE workspace_id = ?1 AND user_id = ?2 AND role_id = ?3",
+        )
+        .bind(workspace_id.to_string())
+        .bind(user_id.to_string())
+        .bind(role_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn list_member_role_ids(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+    ) -> Result<Vec<EntityId>, DbError> {
+        let rows = sqlx::query(
+            "SELECT role_id FROM member_roles WHERE workspace_id = ?1 AND user_id = ?2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(user_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.into_iter()
+            .map(|r| parse_id(&r.try_get::<String, _>("role_id").map_err(map_sqlx)?))
+            .collect()
+    }
+
+    async fn upsert_channel_override(&self, ov: ChannelOverride) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO channel_overrides (channel_id, role_id, allow, deny)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(channel_id, role_id) DO UPDATE SET
+               allow = excluded.allow,
+               deny = excluded.deny",
+        )
+        .bind(ov.channel_id.to_string())
+        .bind(ov.role_id.to_string())
+        .bind(ov.allow as i64)
+        .bind(ov.deny as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn list_channel_overrides(
+        &self,
+        channel_id: EntityId,
+    ) -> Result<Vec<ChannelOverride>, DbError> {
+        let rows = sqlx::query(
+            "SELECT channel_id, role_id, allow, deny FROM channel_overrides WHERE channel_id = ?1",
+        )
+        .bind(channel_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.into_iter()
+            .map(|row| {
+                Ok(ChannelOverride {
+                    channel_id: parse_id(
+                        &row.try_get::<String, _>("channel_id").map_err(map_sqlx)?,
+                    )?,
+                    role_id: parse_id(&row.try_get::<String, _>("role_id").map_err(map_sqlx)?)?,
+                    allow: row.try_get::<i64, _>("allow").map_err(map_sqlx)? as u64,
+                    deny: row.try_get::<i64, _>("deny").map_err(map_sqlx)? as u64,
+                })
+            })
+            .collect()
+    }
+
+    async fn ensure_default_roles(&self, workspace_id: EntityId) -> Result<(Role, Role), DbError> {
+        let owner = self
+            .upsert_role(Role {
+                id: EntityId::now(),
+                workspace_id,
+                name: "owner".to_string(),
+                permissions: Permissions::ADMIN,
+                mentionable: false,
+                external_id: None,
+            })
+            .await?;
+        let member = self
+            .upsert_role(Role {
+                id: EntityId::now(),
+                workspace_id,
+                name: "member".to_string(),
+                permissions: Permissions::DEFAULT_MEMBER,
+                mentionable: false,
+                external_id: None,
+            })
+            .await?;
+        Ok((owner, member))
     }
 }
