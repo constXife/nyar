@@ -1,0 +1,21 @@
+services:
+  nyar-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: nyar-server
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NYAR_BIND: 0.0.0.0:8080
+      NYAR_DB_URL: sqlite:///data/nyar.db?mode=rwc
+      NYAR_BLOBS_DIR: /data/blobs
+    ports:
+      # Bind to localhost by default; terminate TLS in your reverse proxy (Caddy/Nginx/Traefik).
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - nyar_data:/data
+
+volumes:
+  nyar_data:
