@@ -4,7 +4,10 @@ pub mod traits;
 
 pub use memory::InMemoryStore;
 pub use sqlite::SqliteStore;
-pub use traits::{CardStore, ChatStore, DbError, EventLogStore, SearchStore, WorkspaceStore};
+pub use traits::{
+    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, SearchStore,
+    SessionRecord, WorkspaceStore,
+};
 
 #[cfg(test)]
 mod tests {

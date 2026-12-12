@@ -1,5 +1,8 @@
+use argon2::password_hash::SaltString;
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, Mac};
@@ -19,6 +22,10 @@ pub enum CryptoError {
     EncryptFailed,
     #[error("decryption failed (wrong key or tampered ciphertext)")]
     DecryptFailed,
+    #[error("password length must be between 10 and 128 characters")]
+    InvalidPasswordLength,
+    #[error("password hashing failed")]
+    PasswordHashFailed,
 }
 
 /// 256-bit symmetric master key for application-level secret encryption (tokens, webhook secrets).
@@ -103,6 +110,42 @@ pub fn verify_hmac_sha256(secret: &[u8], payload: &[u8], signature_hex: &str) ->
     mac.verify_slice(&sig_bytes).is_ok()
 }
 
+/// Generates a 256-bit CSPRNG opaque bearer token with the given prefix (e.g. `nyar_sess_`).
+/// Only the SHA-256 hash (`sha256_hex`) should ever be persisted in the database.
+pub fn generate_prefixed_token(prefix: &str) -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    format!("{prefix}{}", hex::encode(bytes))
+}
+
+/// Hashes a user password with Argon2id and a unique 128-bit random salt (OWASP recommended).
+/// Enforces length bounds (`10..=128`) to prevent weak passwords and CPU-exhaustion DoS.
+pub fn hash_password(password: &str) -> Result<String, CryptoError> {
+    let len = password.chars().count();
+    if !(10..=128).contains(&len) {
+        return Err(CryptoError::InvalidPasswordLength);
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|_| CryptoError::PasswordHashFailed)
+}
+
+/// Verifies a plaintext password against a stored PHC Argon2id hash in constant time.
+pub fn verify_password(password: &str, phc_hash: &str) -> bool {
+    let len = password.chars().count();
+    if len == 0 || len > 128 {
+        return false;
+    }
+    let Ok(parsed) = PasswordHash::new(phc_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +186,23 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn argon2_password_hash_and_verify() {
+        assert!(hash_password("short").is_err());
+        let hash = hash_password("correct-horse-battery-staple").expect("hash");
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(verify_password("correct-horse-battery-staple", &hash));
+        assert!(!verify_password("wrong-password-attempt", &hash));
+    }
+
+    #[test]
+    fn prefixed_token_has_256_bits_entropy() {
+        let t1 = generate_prefixed_token("nyar_sess_");
+        let t2 = generate_prefixed_token("nyar_sess_");
+        assert!(t1.starts_with("nyar_sess_"));
+        assert_eq!(t1.len(), "nyar_sess_".len() + 64);
+        assert_ne!(t1, t2);
     }
 }

@@ -3,6 +3,8 @@ pub mod auth;
 pub mod blob;
 pub mod bus;
 pub mod gateway;
+pub mod oidc;
+pub mod rate_limit;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -10,16 +12,17 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use nyar_core::{
-    AttentionLevel, Channel, EntityId, LiveCard, Message, Permissions, SearchHit, Workspace,
+    AttentionLevel, AuthContext, Channel, EntityId, LiveCard, Message, Permissions, SearchHit,
+    User, Workspace,
 };
 use nyar_db::{
-    CardStore, ChatStore, DbError, EventLogStore, InMemoryStore, SearchStore, SqliteStore,
-    WorkspaceStore,
+    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, InMemoryStore,
+    SearchStore, SessionRecord, SqliteStore, WorkspaceStore,
 };
 use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
@@ -30,9 +33,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::action::{ActionDispatcher, NoopActionDispatcher};
-use crate::auth::{AuthProvider, Authorizer, DefaultAuthorizer, DevAuthProvider};
+use crate::auth::{
+    APP_TOKEN_PREFIX, AuthProvider, Authorizer, DbAuthProvider, DefaultAuthorizer, DevAuthProvider,
+    RegistrationPolicy, SESSION_TOKEN_PREFIX, extract_bearer_token,
+};
 use crate::blob::{BlobError, BlobMeta, BlobStorage, InMemoryBlobStorage, LocalFsBlobStorage};
 use crate::bus::{EventBus, InMemoryEventBus, SequencedEvent};
+use crate::oidc::{OidcAdapter, OidcConfig, OidcError, OidcStartResponse};
+use crate::rate_limit::{
+    AuthRateLimitConfig, AuthRateLimiter, OptionalPeerAddr, too_many_requests,
+};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -57,31 +67,45 @@ pub struct ServerServices {
     pub cards: Arc<dyn CardStore>,
     pub events: Arc<dyn EventLogStore>,
     pub search: Arc<dyn SearchStore>,
+    pub auth_store: Arc<dyn AuthStore>,
     pub bus: Arc<dyn EventBus>,
     pub triage: Arc<dyn TriageHook>,
     pub auth: Arc<dyn AuthProvider>,
     pub authorizer: Arc<dyn Authorizer>,
     pub blobs: Arc<dyn BlobStorage>,
     pub actions: Arc<dyn ActionDispatcher>,
+    pub registration_policy: RegistrationPolicy,
+    pub oidc: Option<Arc<OidcAdapter>>,
+    pub rate_limiter: Arc<AuthRateLimiter>,
 }
 
 impl ServerServices {
     pub fn from_store<S>(store: Arc<S>) -> Self
     where
-        S: WorkspaceStore + ChatStore + CardStore + EventLogStore + SearchStore + 'static,
+        S: WorkspaceStore
+            + ChatStore
+            + CardStore
+            + EventLogStore
+            + SearchStore
+            + AuthStore
+            + 'static,
     {
         Self {
             workspaces: store.clone(),
             chat: store.clone(),
             cards: store.clone(),
             events: store.clone(),
-            search: store,
+            search: store.clone(),
+            auth_store: store,
             bus: Arc::new(InMemoryEventBus::default()),
             triage: Arc::new(DefaultTriageHook),
             auth: Arc::new(DevAuthProvider),
             authorizer: Arc::new(DefaultAuthorizer),
             blobs: Arc::new(InMemoryBlobStorage::default()),
             actions: Arc::new(NoopActionDispatcher),
+            registration_policy: RegistrationPolicy::Open,
+            oidc: None,
+            rate_limiter: Arc::new(AuthRateLimiter::default()),
         }
     }
 
@@ -117,6 +141,21 @@ impl ServerServices {
 
     pub fn with_actions(mut self, actions: Arc<dyn ActionDispatcher>) -> Self {
         self.actions = actions;
+        self
+    }
+
+    pub fn with_registration_policy(mut self, policy: RegistrationPolicy) -> Self {
+        self.registration_policy = policy;
+        self
+    }
+
+    pub fn with_oidc(mut self, config: OidcConfig) -> Self {
+        self.oidc = Some(Arc::new(OidcAdapter::new(config)));
+        self
+    }
+
+    pub fn with_rate_limiter(mut self, limiter: Arc<AuthRateLimiter>) -> Self {
+        self.rate_limiter = limiter;
         self
     }
 }
@@ -172,6 +211,62 @@ struct SearchQuery {
     limit: usize,
 }
 
+#[derive(Deserialize)]
+struct RegisterRequest {
+    handle: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    password: String,
+    #[serde(default)]
+    invite_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    handle: String,
+    password: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AuthTokenResponse {
+    user: User,
+    access_token: String,
+    expires_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct CreateAppTokenRequest {
+    name: String,
+    scopes: u64,
+    #[serde(default)]
+    allowed_channels: Option<Vec<EntityId>>,
+    #[serde(default)]
+    ttl_days: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CreateAppTokenResponse {
+    id: EntityId,
+    workspace_id: EntityId,
+    name: String,
+    scopes: u64,
+    /// Returned ONCE on creation; only its SHA-256 hash is persisted.
+    token: String,
+}
+
+fn is_valid_handle(handle: &str) -> bool {
+    (2..=32).contains(&handle.len())
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+#[derive(Deserialize)]
+struct OidcCallbackQuery {
+    code: String,
+    state: String,
+}
+
 fn default_limit() -> usize {
     50
 }
@@ -186,10 +281,20 @@ pub fn router(services: ServerServices) -> Router {
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/auth/register", post(register_local))
+        .route("/v1/auth/login", post(login_local))
+        .route("/v1/auth/logout", post(logout_session))
+        .route("/v1/auth/me", get(auth_me))
+        .route("/v1/auth/oidc/start", get(oidc_start))
+        .route("/v1/auth/oidc/callback", get(oidc_callback))
         .route("/v1/gateway", get(ws_gateway))
         .route(
             "/v1/workspaces",
             get(list_workspaces).post(create_workspace),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/app-tokens",
+            post(create_app_token),
         )
         .route(
             "/v1/workspaces/{workspace_id}/channels",
@@ -220,10 +325,302 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-async fn ws_gateway(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+async fn register_local(
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(req): Json<RegisterRequest>,
+) -> Result<(StatusCode, Json<AuthTokenResponse>), Response> {
+    let ip = state.services.rate_limiter.client_ip(peer, &headers);
+    if let Err(retry_after) = state.services.rate_limiter.check_register(&ip) {
+        return Err(too_many_requests(retry_after));
+    }
+
+    if !state
+        .services
+        .registration_policy
+        .allows(req.invite_code.as_deref())
+    {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+
+    let handle = req.handle.trim().to_lowercase();
+    if !is_valid_handle(&handle) {
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    }
+
+    let password_hash = nyar_crypto::hash_password(&req.password)
+        .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+
+    let now = Utc::now();
+    let user = User {
+        id: EntityId::now(),
+        display_name: req
+            .display_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| handle.clone()),
+        handle,
+        created_at: now,
+    };
+
+    let saved_user = state
+        .services
+        .auth_store
+        .create_local_user(user, password_hash)
+        .await
+        .map_err(|err| match err {
+            DbError::Conflict(_) => StatusCode::CONFLICT.into_response(),
+            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        })?;
+
+    let raw_token = nyar_crypto::generate_prefixed_token(SESSION_TOKEN_PREFIX);
+    let expires_at = now + Duration::days(30);
+    state
+        .services
+        .auth_store
+        .create_session(SessionRecord {
+            id: EntityId::now(),
+            user_id: saved_user.id,
+            token_hash: nyar_crypto::sha256_hex(raw_token.as_bytes()),
+            expires_at,
+            revoked_at: None,
+            created_at: now,
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(AuthTokenResponse {
+            user: saved_user,
+            access_token: raw_token,
+            expires_at,
+        }),
+    ))
+}
+
+async fn login_local(
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(req): Json<LoginRequest>,
+) -> Result<Json<AuthTokenResponse>, Response> {
+    let handle = req.handle.trim().to_lowercase();
+    let ip = state.services.rate_limiter.client_ip(peer, &headers);
+    if let Err(retry_after) = state.services.rate_limiter.check_login(&ip, &handle) {
+        return Err(too_many_requests(retry_after));
+    }
+
+    let Some((user, password_hash)) = state
+        .services
+        .auth_store
+        .get_local_user_by_handle(&handle)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+    else {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    };
+
+    if !nyar_crypto::verify_password(&req.password, &password_hash) {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+
+    let now = Utc::now();
+    let raw_token = nyar_crypto::generate_prefixed_token(SESSION_TOKEN_PREFIX);
+    let expires_at = now + Duration::days(30);
+    state
+        .services
+        .auth_store
+        .create_session(SessionRecord {
+            id: EntityId::now(),
+            user_id: user.id,
+            token_hash: nyar_crypto::sha256_hex(raw_token.as_bytes()),
+            expires_at,
+            revoked_at: None,
+            created_at: now,
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+    Ok(Json(AuthTokenResponse {
+        user,
+        access_token: raw_token,
+        expires_at,
+    }))
+}
+
+async fn logout_session(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<StatusCode, StatusCode> {
+    let token = extract_bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !token.starts_with(SESSION_TOKEN_PREFIX) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let hash = nyar_crypto::sha256_hex(token.as_bytes());
+    state
+        .services
+        .auth_store
+        .revoke_session_by_hash(&hash)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn auth_me(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<AuthContext>, StatusCode> {
+    state
+        .services
+        .auth
+        .authenticate(&headers)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::UNAUTHORIZED)
+}
+
+async fn oidc_start(
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<OidcStartResponse>, Response> {
+    let ip = state.services.rate_limiter.client_ip(peer, &headers);
+    if let Err(retry_after) = state.services.rate_limiter.check_oidc_start(&ip) {
+        return Err(too_many_requests(retry_after));
+    }
+
+    let oidc = state
+        .services
+        .oidc
+        .as_ref()
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+    oidc.start_login()
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+async fn oidc_callback(
+    Query(query): Query<OidcCallbackQuery>,
+    State(state): State<AppState>,
+) -> Result<Json<AuthTokenResponse>, StatusCode> {
+    let oidc = state.services.oidc.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let info = oidc
+        .exchange_callback(&query.code, &query.state)
+        .await
+        .map_err(|err| match err {
+            OidcError::InvalidState => StatusCode::UNAUTHORIZED,
+            OidcError::NotConfigured => StatusCode::NOT_FOUND,
+            OidcError::Upstream(_) => StatusCode::BAD_GATEWAY,
+        })?;
+
+    let preferred_handle = info
+        .preferred_username
+        .as_deref()
+        .or_else(|| info.email.as_deref().and_then(|e| e.split('@').next()))
+        .unwrap_or("user");
+    let display_name = info.name.as_deref().unwrap_or(preferred_handle);
+
+    let user = state
+        .services
+        .auth_store
+        .find_or_create_external_user(
+            "oidc",
+            oidc.provider_id(),
+            &info.sub,
+            preferred_handle,
+            display_name,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let now = Utc::now();
+    let raw_token = nyar_crypto::generate_prefixed_token(SESSION_TOKEN_PREFIX);
+    let expires_at = now + Duration::days(30);
+    state
+        .services
+        .auth_store
+        .create_session(SessionRecord {
+            id: EntityId::now(),
+            user_id: user.id,
+            token_hash: nyar_crypto::sha256_hex(raw_token.as_bytes()),
+            expires_at,
+            revoked_at: None,
+            created_at: now,
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(AuthTokenResponse {
+        user,
+        access_token: raw_token,
+        expires_at,
+    }))
+}
+
+async fn create_app_token(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+    Json(req): Json<CreateAppTokenRequest>,
+) -> Result<(StatusCode, Json<CreateAppTokenResponse>), StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::MANAGE_APPS, None)
+        .await?;
+
+    let now = Utc::now();
+    let raw_token = nyar_crypto::generate_prefixed_token(APP_TOKEN_PREFIX);
+    let id = EntityId::now();
+    let expires_at = req.ttl_days.map(|days| now + Duration::days(days.max(1)));
+
+    state
+        .services
+        .auth_store
+        .create_app_token(AppTokenRecord {
+            id,
+            workspace_id: ws_id,
+            app_id: EntityId::now(),
+            installation_id: id,
+            name: req.name.clone(),
+            token_hash: nyar_crypto::sha256_hex(raw_token.as_bytes()),
+            scopes: req.scopes,
+            allowed_channels: req.allowed_channels,
+            expires_at,
+            revoked_at: None,
+            created_at: now,
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateAppTokenResponse {
+            id,
+            workspace_id: ws_id,
+            name: req.name,
+            scopes: req.scopes,
+            token: raw_token,
+        }),
+    ))
+}
+
+async fn ws_gateway(
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let ctx = state
+        .services
+        .auth
+        .authenticate(&headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let authorizer = state.services.authorizer.clone();
     let bus = state.services.bus.clone();
     let events = state.services.events.clone();
-    ws.on_upgrade(move |socket| gateway::handle_socket(socket, bus, events))
+    Ok(ws.on_upgrade(move |socket| gateway::handle_socket(socket, ctx, authorizer, bus, events)))
 }
 
 async fn list_workspaces(
@@ -618,14 +1015,45 @@ pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
             .ensure_default_workspace()
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        tracing::info!(%db_url, %blobs_dir, %ws_id, "connected SQLite store and LocalFsBlobStorage");
-        ServerServices::from_store(store).with_blobs(Arc::new(LocalFsBlobStorage::new(blobs_dir)))
+        let use_dev_auth = std::env::var("NYAR_DEV_AUTH").is_ok_and(|v| v == "1" || v == "true");
+        let reg_policy = match std::env::var("NYAR_INVITE_CODE").ok() {
+            Some(code) if !code.trim().is_empty() => RegistrationPolicy::invite_only(&code),
+            _ if std::env::var("NYAR_REGISTRATION").as_deref() == Ok("disabled") => {
+                RegistrationPolicy::Disabled
+            }
+            _ => RegistrationPolicy::Open,
+        };
+        tracing::info!(
+            %db_url,
+            %blobs_dir,
+            %ws_id,
+            dev_auth = use_dev_auth,
+            "connected SQLite store and LocalFsBlobStorage"
+        );
+        let mut services = ServerServices::from_store(store.clone())
+            .with_blobs(Arc::new(LocalFsBlobStorage::new(blobs_dir)))
+            .with_registration_policy(reg_policy)
+            .with_rate_limiter(Arc::new(AuthRateLimiter::new(
+                AuthRateLimitConfig::from_env(),
+            )));
+        if !use_dev_auth {
+            services = services.with_auth(Arc::new(DbAuthProvider::new(store)));
+        }
+        if let Some(oidc_cfg) = OidcConfig::from_env() {
+            tracing::info!(provider = %oidc_cfg.provider_id, issuer = %oidc_cfg.issuer_url, "enabled OIDC login adapter");
+            services = services.with_oidc(oidc_cfg);
+        }
+        services
     };
 
     let app = router(services);
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "nyar-server listening");
-    axum::serve(listener, app).await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -937,5 +1365,527 @@ mod tests {
         let cb: CardActionCallback = ok.json().await.unwrap();
         assert_eq!(cb.action_id, "shutoff_valve");
         assert_eq!(cb.execution_id, "exec-1");
+    }
+
+    #[tokio::test]
+    async fn local_auth_register_login_logout_and_app_token_flow() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let ws_id = store.ensure_default_workspace().await.unwrap();
+        let ch_id = store.list_channels(ws_id).await.unwrap()[0].id;
+
+        let services = ServerServices::from_store(store.clone())
+            .with_auth(Arc::new(DbAuthProvider::new(store.clone())))
+            .with_registration_policy(RegistrationPolicy::invite_only("homelab-secret-2026"));
+        let app = router(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        // 1. Fail-closed without token -> 401
+        let r = http
+            .get(format!("http://{addr}/v1/auth/me"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Invite-only rejects wrong invite -> 403
+        let r = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "password": "correct-horse-battery-staple",
+                "invite_code": "wrong-code"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        // 3. Valid invite + Argon2id password -> 201 + nyar_sess_* token
+        let reg: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "password": "correct-horse-battery-staple",
+                "invite_code": "homelab-secret-2026"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(reg.access_token.starts_with(SESSION_TOKEN_PREFIX));
+
+        // Verify raw token is NOT stored in DB (only SHA-256 hash)
+        assert!(
+            store
+                .get_session_by_hash(&reg.access_token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_session_by_hash(&nyar_crypto::sha256_hex(reg.access_token.as_bytes()))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 4. Wrong password and unknown user both return identical 401
+        for (h, pw) in [
+            ("alice", "wrong-password-123"),
+            ("nobody", "correct-horse-battery-staple"),
+        ] {
+            let r = http
+                .post(format!("http://{addr}/v1/auth/login"))
+                .json(&serde_json::json!({ "handle": h, "password": pw }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 5. Create narrowed App token (UPSERT_CARDS only)
+        let app_tok: CreateAppTokenResponse = http
+            .post(format!("http://{addr}/v1/workspaces/{ws_id}/app-tokens"))
+            .bearer_auth(&reg.access_token)
+            .json(&serde_json::json!({
+                "name": "home-assistant",
+                "scopes": Permissions::UPSERT_CARDS,
+                "allowed_channels": [ch_id]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(app_tok.token.starts_with(APP_TOKEN_PREFIX));
+
+        // App token can upsert a card (200) but cannot send messages (403)
+        let ok = http
+            .post(format!("http://{addr}/v1/workspaces/{ws_id}/cards"))
+            .bearer_auth(&app_tok.token)
+            .json(&UpsertCardRequest {
+                entity_key: "home:washer".into(),
+                channel_id: ch_id,
+                title: "Washer".into(),
+                status: CardStatus::Running,
+                phases: vec![],
+                metrics: vec![],
+                actions: vec![],
+                pinned: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let denied = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{ch_id}/messages"
+            ))
+            .bearer_auth(&app_tok.token)
+            .json(&SendMessageRequest {
+                author: ActorRef::ephemeral_user("home-assistant"),
+                content: MessageContent::plaintext("denied"),
+                thread_id: None,
+                client_nonce: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        // 6. Logout revokes session immediately -> subsequent /v1/auth/me returns 401
+        let logout = http
+            .post(format!("http://{addr}/v1/auth/logout"))
+            .bearer_auth(&reg.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+
+        let after_logout = http
+            .get(format!("http://{addr}/v1/auth/me"))
+            .bearer_auth(&reg.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn gateway_rejects_unauthenticated_and_filters_cross_workspace_events() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let ws_a = store.ensure_default_workspace().await.unwrap();
+        let ch_a = store.list_channels(ws_a).await.unwrap()[0].id;
+
+        let ws_b = store
+            .create_workspace(Workspace {
+                id: EntityId::now(),
+                slug: "ws-b".into(),
+                name: "Workspace B".into(),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap()
+            .id;
+        let ch_b = store
+            .create_channel(Channel {
+                id: EntityId::now(),
+                workspace_id: ws_b,
+                name: "secret-b".into(),
+                kind: nyar_core::ChannelKind::Text,
+                encrypted: false,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap()
+            .id;
+
+        let mut tokens = HashMap::new();
+        tokens.insert(
+            "ws-a-token".to_string(),
+            AuthContext {
+                actor: ActorRef::ephemeral_user("alice-a"),
+                workspace_id: Some(ws_a),
+                role_ids: vec![],
+                token_scopes: Some(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
+                allowed_channels: None,
+            },
+        );
+        tokens.insert(
+            "ws-b-token".to_string(),
+            AuthContext {
+                actor: ActorRef::ephemeral_user("bob-b"),
+                workspace_id: Some(ws_b),
+                role_ids: vec![],
+                token_scopes: Some(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
+                allowed_channels: None,
+            },
+        );
+
+        let app = router(
+            ServerServices::from_store(store)
+                .with_auth(Arc::new(StaticTokenAuthProvider::new(tokens))),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // 1. Unauthenticated WS handshake must be rejected with 401
+        let unauth_ws = connect_async(format!("ws://{addr}/v1/gateway")).await;
+        assert!(unauth_ws.is_err());
+
+        // 2. Authenticated WS scoped to ws_a connects cleanly
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = format!("ws://{addr}/v1/gateway")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("authorization", "Bearer ws-a-token".parse().unwrap());
+        let (mut ws, _) = connect_async(req).await.expect("connect ws_a");
+        let _ = ws.next().await.unwrap().unwrap(); // Ready
+
+        // 3. Send a message in ws_b (must NOT be delivered to ws_a socket) and then in ws_a
+        let http = reqwest::Client::new();
+        http.post(format!(
+            "http://{addr}/v1/workspaces/{ws_b}/channels/{ch_b}/messages"
+        ))
+        .bearer_auth("ws-b-token")
+        .json(&SendMessageRequest {
+            author: ActorRef::ephemeral_user("bob-b"),
+            content: MessageContent::plaintext("secret in ws_b"),
+            thread_id: None,
+            client_nonce: None,
+        })
+        .send()
+        .await
+        .unwrap();
+
+        http.post(format!(
+            "http://{addr}/v1/workspaces/{ws_a}/channels/{ch_a}/messages"
+        ))
+        .bearer_auth("ws-a-token")
+        .json(&SendMessageRequest {
+            author: ActorRef::ephemeral_user("alice-a"),
+            content: MessageContent::plaintext("hello ws_a"),
+            thread_id: None,
+            client_nonce: None,
+        })
+        .send()
+        .await
+        .unwrap();
+
+        // Next event received on ws_a MUST be ws_a's message, NOT ws_b's!
+        let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let frame: ServerFrame = serde_json::from_str(&text).unwrap();
+        match frame {
+            ServerFrame::Event {
+                workspace_id,
+                payload: GatewayEvent::MessageCreated { message },
+                ..
+            } => {
+                assert_eq!(workspace_id, ws_a);
+                assert_eq!(message.content.as_plaintext(), Some("hello ws_a"));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_pkce_flow_with_rauthy_compatible_provider() {
+        // Spin up a local mock Rauthy/OIDC provider that enforces PKCE S256 verification.
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let issuer = format!("http://{mock_addr}");
+        let expected_challenge = Arc::new(tokio::sync::RwLock::new(String::new()));
+        let challenge_for_token = expected_challenge.clone();
+
+        let issuer_clone = issuer.clone();
+        let mock_app = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let iss = issuer_clone.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/authorize"),
+                            "token_endpoint": format!("{iss}/token"),
+                            "userinfo_endpoint": format!("{iss}/userinfo"),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                post(
+                    move |axum::Form(params): axum::Form<HashMap<String, String>>| {
+                        let chal_lock = challenge_for_token.clone();
+                        async move {
+                            let verifier = params.get("code_verifier").cloned().unwrap_or_default();
+                            let expected = chal_lock.read().await.clone();
+                            if crate::oidc::pkce_s256_challenge(&verifier) != expected {
+                                return Err(StatusCode::BAD_REQUEST);
+                            }
+                            Ok(Json(serde_json::json!({
+                                "access_token": "rauthy-access-token-123"
+                            })))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/userinfo",
+                get(|headers: HeaderMap| async move {
+                    if extract_bearer_token(&headers) != Some("rauthy-access-token-123") {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    Ok(Json(serde_json::json!({
+                        "sub": "rauthy-sub-001",
+                        "preferred_username": "constxife",
+                        "name": "ConstXife",
+                        "email": "constxife@home.example"
+                    })))
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let services = ServerServices::from_store(store.clone())
+            .with_auth(Arc::new(DbAuthProvider::new(store)))
+            .with_oidc(OidcConfig {
+                provider_id: "rauthy".into(),
+                issuer_url: issuer,
+                client_id: "nyar-homelab".into(),
+                client_secret: None, // public PKCE client
+                redirect_uri: "http://127.0.0.1/v1/auth/oidc/callback".into(),
+                scopes: "openid profile email".into(),
+            });
+        let app = router(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        // 1. Start OIDC login -> receive authorize_url with PKCE S256 challenge + state
+        let start: OidcStartResponse = http
+            .get(format!("http://{addr}/v1/auth/oidc/start"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let parsed = reqwest::Url::parse(&start.authorize_url).unwrap();
+        let challenge = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .map(|(_, v)| v.to_string())
+            .expect("PKCE code_challenge present");
+        *expected_challenge.write().await = challenge;
+
+        // 2. Callback exchanges code + PKCE verifier -> creates User + nyar_sess_*
+        let first: AuthTokenResponse = http
+            .get(format!("http://{addr}/v1/auth/oidc/callback"))
+            .query(&[("code", "auth-code-1"), ("state", start.state.as_str())])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(first.user.handle, "constxife");
+        assert!(first.access_token.starts_with(SESSION_TOKEN_PREFIX));
+
+        // 3. Replaying the same state must be rejected with 401
+        let replay = http
+            .get(format!("http://{addr}/v1/auth/oidc/callback"))
+            .query(&[("code", "auth-code-1"), ("state", start.state.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Returned nyar_sess_* works on /v1/auth/me
+        let me: AuthContext = http
+            .get(format!("http://{addr}/v1/auth/me"))
+            .bearer_auth(&first.access_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me.actor.display_name(), "constxife");
+
+        // 5. Second OIDC login maps to the exact same User ID via user_identities
+        let start2: OidcStartResponse = http
+            .get(format!("http://{addr}/v1/auth/oidc/start"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let parsed2 = reqwest::Url::parse(&start2.authorize_url).unwrap();
+        let challenge2 = parsed2
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .map(|(_, v)| v.to_string())
+            .unwrap();
+        *expected_challenge.write().await = challenge2;
+
+        let second: AuthTokenResponse = http
+            .get(format!("http://{addr}/v1/auth/oidc/callback"))
+            .query(&[("code", "auth-code-2"), ("state", start2.state.as_str())])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(second.user.id, first.user.id);
+    }
+
+    #[tokio::test]
+    async fn auth_endpoints_enforce_rate_limits_with_retry_after() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let limiter = Arc::new(AuthRateLimiter::new(AuthRateLimitConfig {
+            window: std::time::Duration::from_secs(60),
+            login_per_ip: 10,
+            login_per_handle: 2,
+            register_per_ip: 1,
+            oidc_per_ip: 5,
+            trust_proxy_headers: false,
+            max_buckets: 100,
+        }));
+        let services = ServerServices::from_store(store.clone())
+            .with_auth(Arc::new(DbAuthProvider::new(store)))
+            .with_rate_limiter(limiter);
+
+        let app = router(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        // 1. First registration succeeds, second from same IP gets 429 + Retry-After
+        let reg1 = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "password": "very-strong-password-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg1.status(), StatusCode::CREATED);
+
+        let reg2 = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "bob",
+                "password": "very-strong-password-2"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(reg2.headers().contains_key(axum::http::header::RETRY_AFTER));
+
+        // 2. Two wrong logins return 401, third returns 429 + Retry-After (handle limit = 2)
+        for _ in 0..2 {
+            let bad = http
+                .post(format!("http://{addr}/v1/auth/login"))
+                .json(&serde_json::json!({
+                    "handle": "alice",
+                    "password": "wrong-password-123"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let throttled = http
+            .post(format!("http://{addr}/v1/auth/login"))
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "password": "very-strong-password-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            throttled
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER)
+        );
     }
 }

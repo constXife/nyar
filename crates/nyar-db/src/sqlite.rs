@@ -4,12 +4,16 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nyar_core::{
     ActorRef, CardAction, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, EntityId,
-    LiveCard, Message, MessageContent, ReadCursor, SearchHit, Workspace, WorkspaceEventRecord,
+    LiveCard, Message, MessageContent, ReadCursor, SearchHit, User, Workspace,
+    WorkspaceEventRecord,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
-use crate::traits::{CardStore, ChatStore, DbError, EventLogStore, SearchStore, WorkspaceStore};
+use crate::traits::{
+    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, SearchStore,
+    SessionRecord, WorkspaceStore,
+};
 
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
 
@@ -727,5 +731,354 @@ impl SearchStore for SqliteStore {
                 })
             })
             .collect()
+    }
+}
+
+#[async_trait]
+impl AuthStore for SqliteStore {
+    async fn create_local_user(&self, user: User, password_hash: String) -> Result<User, DbError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        sqlx::query(
+            "INSERT INTO users (id, handle, display_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(user.id.to_string())
+        .bind(&user.handle)
+        .bind(&user.display_name)
+        .bind(user.created_at.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query("INSERT INTO user_seq (user_id, last_seq) VALUES (?1, 0)")
+            .bind(user.id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "INSERT INTO local_credentials (user_id, password_hash, updated_at) VALUES (?1, ?2, ?3)",
+        )
+        .bind(user.id.to_string())
+        .bind(&password_hash)
+        .bind(user.created_at.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "INSERT INTO user_identities (id, user_id, workspace_id, provider_type, provider_id, external_subject, created_at)
+             VALUES (?1, ?2, NULL, 'local_password', 'local', ?3, ?4)",
+        )
+        .bind(EntityId::now().to_string())
+        .bind(user.id.to_string())
+        .bind(&user.handle)
+        .bind(user.created_at.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(user)
+    }
+
+    async fn find_or_create_external_user(
+        &self,
+        provider_type: &str,
+        provider_id: &str,
+        external_subject: &str,
+        preferred_handle: &str,
+        display_name: &str,
+    ) -> Result<User, DbError> {
+        let existing = sqlx::query(
+            "SELECT u.id, u.handle, u.display_name, u.created_at
+             FROM users u
+             INNER JOIN user_identities i ON i.user_id = u.id
+             WHERE i.provider_type = ?1 AND i.provider_id = ?2 AND i.external_subject = ?3",
+        )
+        .bind(provider_type)
+        .bind(provider_id)
+        .bind(external_subject)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        if let Some(r) = existing {
+            return Ok(User {
+                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                handle: r.try_get("handle").map_err(map_sqlx)?,
+                display_name: r.try_get("display_name").map_err(map_sqlx)?,
+                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+            });
+        }
+
+        let now = Utc::now();
+        let user_id = EntityId::now();
+        // Sanitize handle and append short unique suffix if already taken.
+        let base: String = preferred_handle
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-')
+            .take(24)
+            .collect();
+        let base = if base.len() >= 2 {
+            base
+        } else {
+            "user".to_string()
+        };
+        let handle_taken: bool = sqlx::query("SELECT 1 FROM users WHERE handle = ?1")
+            .bind(&base)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx)?
+            .is_some();
+        let handle = if handle_taken {
+            format!("{base}-{}", &user_id.to_string()[..6])
+        } else {
+            base
+        };
+
+        let user = User {
+            id: user_id,
+            handle,
+            display_name: if display_name.trim().is_empty() {
+                preferred_handle.to_string()
+            } else {
+                display_name.to_string()
+            },
+            created_at: now,
+        };
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        sqlx::query(
+            "INSERT INTO users (id, handle, display_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(user.id.to_string())
+        .bind(&user.handle)
+        .bind(&user.display_name)
+        .bind(user.created_at.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query("INSERT INTO user_seq (user_id, last_seq) VALUES (?1, 0)")
+            .bind(user.id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "INSERT INTO user_identities (id, user_id, workspace_id, provider_type, provider_id, external_subject, created_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6)",
+        )
+        .bind(EntityId::now().to_string())
+        .bind(user.id.to_string())
+        .bind(provider_type)
+        .bind(provider_id)
+        .bind(external_subject)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(user)
+    }
+
+    async fn get_local_user_by_handle(
+        &self,
+        handle: &str,
+    ) -> Result<Option<(User, String)>, DbError> {
+        let row = sqlx::query(
+            "SELECT u.id, u.handle, u.display_name, u.created_at, c.password_hash
+             FROM users u
+             INNER JOIN local_credentials c ON c.user_id = u.id
+             WHERE u.handle = ?1",
+        )
+        .bind(handle)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        row.map(|r| {
+            let user = User {
+                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                handle: r.try_get("handle").map_err(map_sqlx)?,
+                display_name: r.try_get("display_name").map_err(map_sqlx)?,
+                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+            };
+            let hash: String = r.try_get("password_hash").map_err(map_sqlx)?;
+            Ok((user, hash))
+        })
+        .transpose()
+    }
+
+    async fn get_user_by_id(&self, user_id: EntityId) -> Result<Option<User>, DbError> {
+        let row =
+            sqlx::query("SELECT id, handle, display_name, created_at FROM users WHERE id = ?1")
+                .bind(user_id.to_string())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx)?;
+
+        row.map(|r| {
+            Ok(User {
+                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                handle: r.try_get("handle").map_err(map_sqlx)?,
+                display_name: r.try_get("display_name").map_err(map_sqlx)?,
+                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn count_users(&self) -> Result<u64, DbError> {
+        let row = sqlx::query("SELECT COUNT(*) AS cnt FROM users")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(row.try_get::<i64, _>("cnt").map_err(map_sqlx)? as u64)
+    }
+
+    async fn create_session(&self, session: SessionRecord) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, token_hash, expires_at, revoked_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(session.id.to_string())
+        .bind(session.user_id.to_string())
+        .bind(&session.token_hash)
+        .bind(session.expires_at.to_rfc3339())
+        .bind(session.revoked_at.map(|d| d.to_rfc3339()))
+        .bind(session.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn get_session_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionRecord>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, user_id, token_hash, expires_at, revoked_at, created_at
+             FROM sessions WHERE token_hash = ?1",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        row.map(|r| {
+            let revoked_raw: Option<String> = r.try_get("revoked_at").map_err(map_sqlx)?;
+            Ok(SessionRecord {
+                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                user_id: parse_id(&r.try_get::<String, _>("user_id").map_err(map_sqlx)?)?,
+                token_hash: r.try_get("token_hash").map_err(map_sqlx)?,
+                expires_at: parse_dt(&r.try_get::<String, _>("expires_at").map_err(map_sqlx)?)?,
+                revoked_at: revoked_raw.as_deref().map(parse_dt).transpose()?,
+                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn revoke_session_by_hash(&self, token_hash: &str) -> Result<(), DbError> {
+        sqlx::query("UPDATE sessions SET revoked_at = ?1 WHERE token_hash = ?2")
+            .bind(Utc::now().to_rfc3339())
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn create_app_token(&self, token: AppTokenRecord) -> Result<(), DbError> {
+        let channels_json = token
+            .allowed_channels
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| DbError::Internal(e.to_string()))?;
+
+        sqlx::query(
+            "INSERT INTO app_tokens
+                (id, workspace_id, app_id, installation_id, name, token_hash, scopes, allowed_channels_json, expires_at, revoked_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .bind(token.id.to_string())
+        .bind(token.workspace_id.to_string())
+        .bind(token.app_id.to_string())
+        .bind(token.installation_id.to_string())
+        .bind(&token.name)
+        .bind(&token.token_hash)
+        .bind(token.scopes as i64)
+        .bind(&channels_json)
+        .bind(token.expires_at.map(|d| d.to_rfc3339()))
+        .bind(token.revoked_at.map(|d| d.to_rfc3339()))
+        .bind(token.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn get_app_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<AppTokenRecord>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, workspace_id, app_id, installation_id, name, token_hash, scopes, allowed_channels_json, expires_at, revoked_at, created_at
+             FROM app_tokens WHERE token_hash = ?1",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        row.map(|r| {
+            let channels_raw: Option<String> =
+                r.try_get("allowed_channels_json").map_err(map_sqlx)?;
+            let allowed_channels: Option<Vec<EntityId>> = channels_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let expires_raw: Option<String> = r.try_get("expires_at").map_err(map_sqlx)?;
+            let revoked_raw: Option<String> = r.try_get("revoked_at").map_err(map_sqlx)?;
+
+            Ok(AppTokenRecord {
+                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                workspace_id: parse_id(&r.try_get::<String, _>("workspace_id").map_err(map_sqlx)?)?,
+                app_id: parse_id(&r.try_get::<String, _>("app_id").map_err(map_sqlx)?)?,
+                installation_id: parse_id(
+                    &r.try_get::<String, _>("installation_id")
+                        .map_err(map_sqlx)?,
+                )?,
+                name: r.try_get("name").map_err(map_sqlx)?,
+                token_hash: r.try_get("token_hash").map_err(map_sqlx)?,
+                scopes: r.try_get::<i64, _>("scopes").map_err(map_sqlx)? as u64,
+                allowed_channels,
+                expires_at: expires_raw.as_deref().map(parse_dt).transpose()?,
+                revoked_at: revoked_raw.as_deref().map(parse_dt).transpose()?,
+                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn revoke_app_token(
+        &self,
+        workspace_id: EntityId,
+        token_id: EntityId,
+    ) -> Result<(), DbError> {
+        sqlx::query("UPDATE app_tokens SET revoked_at = ?1 WHERE workspace_id = ?2 AND id = ?3")
+            .bind(Utc::now().to_rfc3339())
+            .bind(workspace_id.to_string())
+            .bind(token_id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
     }
 }

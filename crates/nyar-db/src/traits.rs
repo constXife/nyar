@@ -1,6 +1,8 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use nyar_core::{
-    Channel, EntityId, LiveCard, Message, ReadCursor, SearchHit, Workspace, WorkspaceEventRecord,
+    Channel, EntityId, LiveCard, Message, ReadCursor, SearchHit, User, Workspace,
+    WorkspaceEventRecord,
 };
 use thiserror::Error;
 
@@ -93,4 +95,74 @@ pub trait SearchStore: Send + Sync {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchHit>, DbError>;
+}
+
+/// Persisted user session (stores only `token_hash`, never the raw bearer token).
+#[derive(Debug, Clone)]
+pub struct SessionRecord {
+    pub id: EntityId,
+    pub user_id: EntityId,
+    pub token_hash: String,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Persisted App/workload API token (stores only `token_hash`, never the raw bearer token).
+#[derive(Debug, Clone)]
+pub struct AppTokenRecord {
+    pub id: EntityId,
+    pub workspace_id: EntityId,
+    pub app_id: EntityId,
+    pub installation_id: EntityId,
+    pub name: String,
+    pub token_hash: String,
+    pub scopes: u64,
+    pub allowed_channels: Option<Vec<EntityId>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[async_trait]
+pub trait AuthStore: Send + Sync {
+    async fn create_local_user(&self, user: User, password_hash: String) -> Result<User, DbError>;
+
+    async fn find_or_create_external_user(
+        &self,
+        provider_type: &str,
+        provider_id: &str,
+        external_subject: &str,
+        preferred_handle: &str,
+        display_name: &str,
+    ) -> Result<User, DbError>;
+
+    async fn get_local_user_by_handle(
+        &self,
+        handle: &str,
+    ) -> Result<Option<(User, String)>, DbError>;
+
+    async fn get_user_by_id(&self, user_id: EntityId) -> Result<Option<User>, DbError>;
+
+    async fn count_users(&self) -> Result<u64, DbError>;
+
+    async fn create_session(&self, session: SessionRecord) -> Result<(), DbError>;
+
+    async fn get_session_by_hash(&self, token_hash: &str)
+    -> Result<Option<SessionRecord>, DbError>;
+
+    async fn revoke_session_by_hash(&self, token_hash: &str) -> Result<(), DbError>;
+
+    async fn create_app_token(&self, token: AppTokenRecord) -> Result<(), DbError>;
+
+    async fn get_app_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<AppTokenRecord>, DbError>;
+
+    async fn revoke_app_token(
+        &self,
+        workspace_id: EntityId,
+        token_id: EntityId,
+    ) -> Result<(), DbError>;
 }

@@ -33,6 +33,7 @@ nyar-client = { path = "crates/nyar-client" }
 nyar-client-sqlite = { path = "crates/nyar-client-sqlite" }
 nyar-ui-core = { path = "crates/nyar-ui-core" }
 
+argon2 = "0.5"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"

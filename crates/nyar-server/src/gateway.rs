@@ -3,17 +3,28 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use nyar_core::EntityId;
+use nyar_core::{AuthContext, EntityId, Permissions};
 use nyar_db::EventLogStore;
 use nyar_protocol::{ClientFrame, GatewayEvent, ServerFrame};
 use uuid::Uuid;
 
+use crate::auth::Authorizer;
 use crate::bus::EventBus;
 
 const MAX_REPLAY_BATCH: usize = 500;
 
+fn event_channel_id(event: &GatewayEvent) -> Option<EntityId> {
+    match event {
+        GatewayEvent::MessageCreated { message } => Some(message.channel_id),
+        GatewayEvent::CardUpserted { card, .. } => Some(card.channel_id),
+        GatewayEvent::CardActionExecuted { callback } => Some(callback.channel_id),
+    }
+}
+
 pub async fn handle_socket(
     socket: WebSocket,
+    ctx: AuthContext,
+    authorizer: Arc<dyn Authorizer>,
     bus: Arc<dyn EventBus>,
     events: Arc<dyn EventLogStore>,
 ) {
@@ -43,11 +54,17 @@ pub async fn handle_socket(
                                 let _ = send_frame(&mut sender, &ServerFrame::Ready { session_id: session_id.clone() }).await;
                             }
                             ClientFrame::Resume { workspace_id: Some(ws_id), last_seq, .. } => {
+                                if !authorizer.authorize(&ctx, ws_id, Permissions::VIEW_CHANNEL, None).await {
+                                    continue;
+                                }
                                 if let Ok(replayed) = events.replay_workspace_events(ws_id, last_seq, MAX_REPLAY_BATCH).await {
                                     for rec in replayed {
                                         let Ok(payload) = serde_json::from_str::<GatewayEvent>(&rec.payload_json) else {
                                             continue;
                                         };
+                                        if !authorizer.authorize(&ctx, ws_id, Permissions::VIEW_CHANNEL, event_channel_id(&payload)).await {
+                                            continue;
+                                        }
                                         let entry = last_sent_seq.entry(ws_id).or_insert(0);
                                         *entry = (*entry).max(rec.seq);
                                         let frame = ServerFrame::Event {
@@ -77,6 +94,12 @@ pub async fn handle_socket(
             event = rx.recv() => {
                 match event {
                     Ok(ev) => {
+                        if !authorizer
+                            .authorize(&ctx, ev.workspace_id, Permissions::VIEW_CHANNEL, event_channel_id(&ev.payload))
+                            .await
+                        {
+                            continue;
+                        }
                         let entry = last_sent_seq.entry(ev.workspace_id).or_insert(0);
                         if ev.seq > *entry {
                             *entry = ev.seq;

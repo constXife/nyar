@@ -5,14 +5,18 @@ use async_trait::async_trait;
 use chrono::Utc;
 use nyar_core::{
     ActorRef, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, EntityId, LiveCard, Message,
-    MessageContent, PhaseState, ReadCursor, SearchHit, Workspace, WorkspaceEventRecord,
+    MessageContent, PhaseState, ReadCursor, SearchHit, User, Workspace, WorkspaceEventRecord,
 };
 use tokio::sync::RwLock;
 
-use crate::traits::{CardStore, ChatStore, DbError, EventLogStore, SearchStore, WorkspaceStore};
+use crate::traits::{
+    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, SearchStore,
+    SessionRecord, WorkspaceStore,
+};
 
 type MessageMap = HashMap<(EntityId, EntityId), Vec<Message>>;
 type CursorMap = HashMap<(EntityId, EntityId, EntityId), ReadCursor>;
+type IdentityMap = HashMap<(String, String, String), EntityId>;
 
 /// Lightweight in-memory store for unit tests and local UX demo (`NYAR_DEMO=1`).
 #[derive(Debug, Clone)]
@@ -24,6 +28,10 @@ pub struct InMemoryStore {
     messages: Arc<RwLock<MessageMap>>,
     events: Arc<RwLock<HashMap<EntityId, Vec<WorkspaceEventRecord>>>>,
     cursors: Arc<RwLock<CursorMap>>,
+    users: Arc<RwLock<HashMap<EntityId, (User, String)>>>,
+    identities: Arc<RwLock<IdentityMap>>,
+    sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
+    app_tokens: Arc<RwLock<HashMap<String, AppTokenRecord>>>,
 }
 
 impl Default for InMemoryStore {
@@ -52,6 +60,10 @@ impl Default for InMemoryStore {
             messages: Arc::new(RwLock::new(HashMap::new())),
             events: Arc::new(RwLock::new(HashMap::new())),
             cursors: Arc::new(RwLock::new(HashMap::new())),
+            users: Arc::new(RwLock::new(HashMap::new())),
+            identities: Arc::new(RwLock::new(HashMap::new())),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            app_tokens: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -291,6 +303,10 @@ impl InMemoryStore {
             messages: Arc::new(RwLock::new(messages)),
             events: Arc::new(RwLock::new(HashMap::new())),
             cursors: Arc::new(RwLock::new(HashMap::new())),
+            users: Arc::new(RwLock::new(HashMap::new())),
+            identities: Arc::new(RwLock::new(HashMap::new())),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            app_tokens: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -570,5 +586,120 @@ impl SearchStore for InMemoryStore {
         }
         hits.truncate(limit);
         Ok(hits)
+    }
+}
+
+#[async_trait]
+impl AuthStore for InMemoryStore {
+    async fn create_local_user(&self, user: User, password_hash: String) -> Result<User, DbError> {
+        let mut guard = self.users.write().await;
+        if guard.values().any(|(u, _)| u.handle == user.handle) {
+            return Err(DbError::Conflict(format!(
+                "handle '{}' already exists",
+                user.handle
+            )));
+        }
+        guard.insert(user.id, (user.clone(), password_hash));
+        Ok(user)
+    }
+
+    async fn find_or_create_external_user(
+        &self,
+        provider_type: &str,
+        provider_id: &str,
+        external_subject: &str,
+        preferred_handle: &str,
+        display_name: &str,
+    ) -> Result<User, DbError> {
+        let key = (
+            provider_type.to_string(),
+            provider_id.to_string(),
+            external_subject.to_string(),
+        );
+        if let Some(&uid) = self.identities.read().await.get(&key)
+            && let Some((u, _)) = self.users.read().await.get(&uid)
+        {
+            return Ok(u.clone());
+        }
+        let user = User {
+            id: EntityId::now(),
+            handle: preferred_handle.to_lowercase(),
+            display_name: display_name.to_string(),
+            created_at: Utc::now(),
+        };
+        self.users
+            .write()
+            .await
+            .insert(user.id, (user.clone(), String::new()));
+        self.identities.write().await.insert(key, user.id);
+        Ok(user)
+    }
+
+    async fn get_local_user_by_handle(
+        &self,
+        handle: &str,
+    ) -> Result<Option<(User, String)>, DbError> {
+        let guard = self.users.read().await;
+        Ok(guard.values().find(|(u, _)| u.handle == handle).cloned())
+    }
+
+    async fn get_user_by_id(&self, user_id: EntityId) -> Result<Option<User>, DbError> {
+        let guard = self.users.read().await;
+        Ok(guard.get(&user_id).map(|(u, _)| u.clone()))
+    }
+
+    async fn count_users(&self) -> Result<u64, DbError> {
+        Ok(self.users.read().await.len() as u64)
+    }
+
+    async fn create_session(&self, session: SessionRecord) -> Result<(), DbError> {
+        self.sessions
+            .write()
+            .await
+            .insert(session.token_hash.clone(), session);
+        Ok(())
+    }
+
+    async fn get_session_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionRecord>, DbError> {
+        Ok(self.sessions.read().await.get(token_hash).cloned())
+    }
+
+    async fn revoke_session_by_hash(&self, token_hash: &str) -> Result<(), DbError> {
+        if let Some(sess) = self.sessions.write().await.get_mut(token_hash) {
+            sess.revoked_at = Some(Utc::now());
+        }
+        Ok(())
+    }
+
+    async fn create_app_token(&self, token: AppTokenRecord) -> Result<(), DbError> {
+        self.app_tokens
+            .write()
+            .await
+            .insert(token.token_hash.clone(), token);
+        Ok(())
+    }
+
+    async fn get_app_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<AppTokenRecord>, DbError> {
+        Ok(self.app_tokens.read().await.get(token_hash).cloned())
+    }
+
+    async fn revoke_app_token(
+        &self,
+        workspace_id: EntityId,
+        token_id: EntityId,
+    ) -> Result<(), DbError> {
+        let mut guard = self.app_tokens.write().await;
+        for tok in guard.values_mut() {
+            if tok.workspace_id == workspace_id && tok.id == token_id {
+                tok.revoked_at = Some(Utc::now());
+            }
+        }
+        Ok(())
     }
 }

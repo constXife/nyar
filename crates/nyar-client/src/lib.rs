@@ -11,6 +11,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -37,6 +38,7 @@ pub enum GatewayUpdate {
 #[derive(Debug, Clone)]
 pub struct NyarClient {
     base_url: String,
+    token: Option<String>,
     http: reqwest::Client,
 }
 
@@ -45,7 +47,20 @@ impl NyarClient {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         Self {
             base_url,
+            token: None,
             http: reqwest::Client::new(),
+        }
+    }
+
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
+    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.token {
+            Some(tok) => req.bearer_auth(tok),
+            None => req,
         }
     }
 
@@ -63,8 +78,7 @@ impl NyarClient {
 
     pub async fn list_workspaces(&self) -> Result<Vec<Workspace>, ClientError> {
         let resp = self
-            .http
-            .get(format!("{}/v1/workspaces", self.base_url))
+            .auth(self.http.get(format!("{}/v1/workspaces", self.base_url)))
             .send()
             .await?
             .error_for_status()?;
@@ -76,8 +90,7 @@ impl NyarClient {
         req: CreateWorkspaceRequest,
     ) -> Result<Workspace, ClientError> {
         let resp = self
-            .http
-            .post(format!("{}/v1/workspaces", self.base_url))
+            .auth(self.http.post(format!("{}/v1/workspaces", self.base_url)))
             .json(&req)
             .send()
             .await?
@@ -87,11 +100,10 @@ impl NyarClient {
 
     pub async fn list_channels(&self, workspace_id: EntityId) -> Result<Vec<Channel>, ClientError> {
         let resp = self
-            .http
-            .get(format!(
+            .auth(self.http.get(format!(
                 "{}/v1/workspaces/{workspace_id}/channels",
                 self.base_url
-            ))
+            )))
             .send()
             .await?
             .error_for_status()?;
@@ -104,11 +116,10 @@ impl NyarClient {
         req: CreateChannelRequest,
     ) -> Result<Channel, ClientError> {
         let resp = self
-            .http
-            .post(format!(
+            .auth(self.http.post(format!(
                 "{}/v1/workspaces/{workspace_id}/channels",
                 self.base_url
-            ))
+            )))
             .json(&req)
             .send()
             .await?
@@ -123,11 +134,10 @@ impl NyarClient {
         limit: usize,
     ) -> Result<Vec<Message>, ClientError> {
         let resp = self
-            .http
-            .get(format!(
+            .auth(self.http.get(format!(
                 "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/messages?limit={limit}",
                 self.base_url
-            ))
+            )))
             .send()
             .await?
             .error_for_status()?;
@@ -141,11 +151,10 @@ impl NyarClient {
         req: SendMessageRequest,
     ) -> Result<Message, ClientError> {
         let resp = self
-            .http
-            .post(format!(
+            .auth(self.http.post(format!(
                 "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/messages",
                 self.base_url
-            ))
+            )))
             .json(&req)
             .send()
             .await?
@@ -155,11 +164,10 @@ impl NyarClient {
 
     pub async fn list_cards(&self, workspace_id: EntityId) -> Result<Vec<LiveCard>, ClientError> {
         let resp = self
-            .http
-            .get(format!(
+            .auth(self.http.get(format!(
                 "{}/v1/workspaces/{workspace_id}/cards",
                 self.base_url
-            ))
+            )))
             .send()
             .await?
             .error_for_status()?;
@@ -172,11 +180,10 @@ impl NyarClient {
         req: UpsertCardRequest,
     ) -> Result<serde_json::Value, ClientError> {
         let resp = self
-            .http
-            .post(format!(
+            .auth(self.http.post(format!(
                 "{}/v1/workspaces/{workspace_id}/cards",
                 self.base_url
-            ))
+            )))
             .json(&req)
             .send()
             .await?
@@ -191,11 +198,10 @@ impl NyarClient {
         req: ExecuteCardActionRequest,
     ) -> Result<CardActionCallback, ClientError> {
         let resp = self
-            .http
-            .post(format!(
+            .auth(self.http.post(format!(
                 "{}/v1/workspaces/{workspace_id}/cards/{entity_key}/actions",
                 self.base_url
-            ))
+            )))
             .json(&req)
             .send()
             .await?
@@ -210,11 +216,10 @@ impl NyarClient {
         limit: usize,
     ) -> Result<Vec<SearchHit>, ClientError> {
         let resp = self
-            .http
-            .get(format!(
+            .auth(self.http.get(format!(
                 "{}/v1/workspaces/{workspace_id}/search",
                 self.base_url
-            ))
+            )))
             .query(&[("q", query), ("limit", &limit.to_string())])
             .send()
             .await?
@@ -234,7 +239,23 @@ impl NyarClient {
                 break;
             }
 
-            match connect_async(&ws_url).await {
+            let ws_req = match ws_url.as_str().into_client_request() {
+                Ok(mut req) => {
+                    if let Some(ref tok) = self.token
+                        && let Ok(val) = format!("Bearer {tok}").parse()
+                    {
+                        req.headers_mut().insert("authorization", val);
+                    }
+                    req
+                }
+                Err(err) => {
+                    let _ = tx.send(GatewayUpdate::Disconnected(err.to_string())).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            };
+
+            match connect_async(ws_req).await {
                 Ok((ws, _)) => {
                     let (mut writer, mut reader) = ws.split();
 
