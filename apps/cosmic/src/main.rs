@@ -20,8 +20,9 @@ use cosmic::widget;
 use cosmic::{Element, executor};
 use futures_util::SinkExt;
 use nyar_client::{GatewayUpdate, NyarClient};
+use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
 use nyar_core::{ActorRef, EntityId, MessageContent};
-use nyar_protocol::SendMessageRequest;
+use nyar_protocol::{GatewayEvent, SendMessageRequest};
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
 use crate::message::{
@@ -82,6 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 struct App {
     core: Core,
     client: NyarClient,
+    local_cache: Option<WorkspaceLocalCache>,
     state: AppState,
     center_view: CenterView,
     right_view: RightView,
@@ -186,6 +188,7 @@ impl cosmic::Application for App {
             Self {
                 core,
                 client,
+                local_cache: None,
                 state,
                 center_view,
                 right_view,
@@ -216,6 +219,35 @@ impl cosmic::Application for App {
         match message {
             Message::Bootstrapped { channels, cards } => {
                 self.last_error = None;
+                if let Some(first_ch) = channels.first() {
+                    let ws_id = first_ch.workspace_id;
+                    let cache = match (
+                        std::env::var("NYAR_CACHE_DIR").ok(),
+                        std::env::var("NYAR_CACHE_KEY_HEX").ok(),
+                    ) {
+                        (Some(dir), Some(key)) => WorkspaceLocalCache::open(
+                            ws_id,
+                            WorkspaceCachePolicy::Persistent,
+                            Some(PathBuf::from(dir).join(format!("ws_{ws_id}.db"))),
+                            Some(&key),
+                        )
+                        .ok(),
+                        _ => WorkspaceLocalCache::open(
+                            ws_id,
+                            WorkspaceCachePolicy::InMemoryOnly,
+                            None,
+                            None,
+                        )
+                        .ok(),
+                    };
+                    if let Some(ref c) = cache {
+                        let _ = c.upsert_channels(&channels);
+                        for card in &cards {
+                            let _ = c.upsert_card(card);
+                        }
+                    }
+                    self.local_cache = cache;
+                }
                 self.state.set_channels(channels);
                 self.state.set_cards(cards);
                 if let Some(channel_id) = self.state.active_channel_id {
@@ -226,6 +258,9 @@ impl cosmic::Application for App {
                 channel_id,
                 messages,
             } => {
+                if let Some(ref cache) = self.local_cache {
+                    let _ = cache.upsert_messages(&messages);
+                }
                 if let Some(first) = messages.first() {
                     self.reactions_by_message
                         .entry(first.id)
@@ -248,6 +283,12 @@ impl cosmic::Application for App {
             }
             Message::SelectChannel(channel_id) => {
                 self.state.select_channel(channel_id);
+                if let Some(ref cache) = self.local_cache
+                    && let Ok(cached) = cache.list_messages(channel_id, 100)
+                    && !cached.is_empty()
+                {
+                    self.state.set_messages(channel_id, cached);
+                }
                 self.center_view = CenterView::Channel;
                 self.context_menu = None;
                 self.toast = None;
@@ -473,6 +514,16 @@ impl cosmic::Application for App {
                     self.state.connection = ConnectionState::Disconnected(reason);
                 }
                 GatewayUpdate::Event(event) => {
+                    if let Some(ref cache) = self.local_cache {
+                        match &event {
+                            GatewayEvent::MessageCreated { message } => {
+                                let _ = cache.upsert_message(message);
+                            }
+                            GatewayEvent::CardUpserted { card, .. } => {
+                                let _ = cache.upsert_card(card);
+                            }
+                        }
+                    }
                     self.state.apply_gateway_event(event);
                 }
                 GatewayUpdate::ResyncRequired { reason, .. } => {

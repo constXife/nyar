@@ -7,6 +7,7 @@ members = [
   "crates/nyar-pipeline",
   "crates/nyar-server",
   "crates/nyar-client",
+  "crates/nyar-client-sqlite",
   "crates/nyar-ui-core",
   "crates/nyar-cli",
 ]
@@ -29,6 +30,7 @@ nyar-db = { path = "crates/nyar-db" }
 nyar-pipeline = { path = "crates/nyar-pipeline" }
 nyar-server = { path = "crates/nyar-server" }
 nyar-client = { path = "crates/nyar-client" }
+nyar-client-sqlite = { path = "crates/nyar-client-sqlite" }
 nyar-ui-core = { path = "crates/nyar-ui-core" }
 
 async-trait = "0.1"
@@ -41,6 +43,7 @@ futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

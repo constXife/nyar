@@ -13,6 +13,7 @@ libcosmic = { git = "https://github.com/pop-os/libcosmic", features = [
   "xdg-portal",
 ] }
 nyar-client = { path = "../../crates/nyar-client" }
+nyar-client-sqlite = { path = "../../crates/nyar-client-sqlite" }
 nyar-core = { path = "../../crates/nyar-core" }
 nyar-protocol = { path = "../../crates/nyar-protocol" }
 nyar-ui-core = { path = "../../crates/nyar-ui-core" }

@@ -17,6 +17,7 @@
         expat
         fontconfig
         freetype
+        openssl
       ];
     in
     {
