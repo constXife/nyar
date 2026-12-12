@@ -15,10 +15,14 @@ const MAX_REPLAY_BATCH: usize = 500;
 
 fn event_channel_id(event: &GatewayEvent) -> Option<EntityId> {
     match event {
-        GatewayEvent::MessageCreated { message } => Some(message.channel_id),
+        GatewayEvent::MessageCreated { message } | GatewayEvent::MessageUpdated { message } => {
+            Some(message.channel_id)
+        }
         GatewayEvent::CardUpserted { card, .. } => Some(card.channel_id),
         GatewayEvent::CardActionExecuted { callback } => Some(callback.channel_id),
-        GatewayEvent::ReactionToggled { channel_id, .. } => Some(*channel_id),
+        GatewayEvent::ReactionToggled { channel_id, .. }
+        | GatewayEvent::MessageDeleted { channel_id, .. }
+        | GatewayEvent::ChannelDeleted { channel_id, .. } => Some(*channel_id),
     }
 }
 

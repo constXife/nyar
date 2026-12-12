@@ -66,4 +66,16 @@ pub enum GatewayEvent {
         emoji: String,
         added: bool,
     },
+    MessageUpdated {
+        message: Message,
+    },
+    MessageDeleted {
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+    },
+    ChannelDeleted {
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    },
 }

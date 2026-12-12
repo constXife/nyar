@@ -446,6 +446,28 @@ impl ChatStore for InMemoryStore {
             .cloned())
     }
 
+    async fn delete_channel(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<bool, DbError> {
+        let mut chs = self.channels.write().await;
+        let before = chs.len();
+        chs.retain(|c| !(c.workspace_id == workspace_id && c.id == channel_id));
+        if chs.len() == before {
+            return Ok(false);
+        }
+        self.messages
+            .write()
+            .await
+            .remove(&(workspace_id, channel_id));
+        self.reactions
+            .write()
+            .await
+            .remove(&(workspace_id, channel_id));
+        Ok(true)
+    }
+
     async fn append_message(&self, message: Message) -> Result<Message, DbError> {
         let exists = self
             .channels
@@ -474,6 +496,62 @@ impl ChatStore for InMemoryStore {
 
         bucket.push(message.clone());
         Ok(message)
+    }
+
+    async fn get_message(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+    ) -> Result<Option<Message>, DbError> {
+        let guard = self.messages.read().await;
+        Ok(guard
+            .get(&(workspace_id, channel_id))
+            .and_then(|msgs| msgs.iter().find(|m| m.id == message_id).cloned()))
+    }
+
+    async fn update_message_content(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+        content: MessageContent,
+    ) -> Result<Option<Message>, DbError> {
+        let mut guard = self.messages.write().await;
+        let Some(msgs) = guard.get_mut(&(workspace_id, channel_id)) else {
+            return Ok(None);
+        };
+        let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id) else {
+            return Ok(None);
+        };
+        msg.content = content;
+        Ok(Some(msg.clone()))
+    }
+
+    async fn delete_message(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+    ) -> Result<bool, DbError> {
+        let mut guard = self.messages.write().await;
+        let Some(msgs) = guard.get_mut(&(workspace_id, channel_id)) else {
+            return Ok(false);
+        };
+        let before = msgs.len();
+        msgs.retain(|m| m.id != message_id);
+        if msgs.len() == before {
+            return Ok(false);
+        }
+        if let Some(reacts) = self
+            .reactions
+            .write()
+            .await
+            .get_mut(&(workspace_id, channel_id))
+        {
+            reacts.retain(|r| r.message_id != message_id);
+        }
+        Ok(true)
     }
 
     async fn list_messages(

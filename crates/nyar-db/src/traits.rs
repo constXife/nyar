@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nyar_core::{
-    Channel, ChannelOverride, EntityId, LiveCard, Message, ReadCursor, Role, SearchHit, User,
-    Workspace, WorkspaceEventRecord,
+    Channel, ChannelOverride, EntityId, LiveCard, Message, MessageContent, ReadCursor, Role,
+    SearchHit, User, Workspace, WorkspaceEventRecord,
 };
 use thiserror::Error;
 
@@ -42,9 +42,37 @@ pub trait ChatStore: Send + Sync {
         channel_id: EntityId,
     ) -> Result<Option<Channel>, DbError>;
 
+    async fn delete_channel(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<bool, DbError>;
+
     /// Appends a message idempotently: if `client_nonce` already exists for
     /// `(workspace_id, channel_id, author_key)`, returns the existing message.
     async fn append_message(&self, message: Message) -> Result<Message, DbError>;
+
+    async fn get_message(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+    ) -> Result<Option<Message>, DbError>;
+
+    async fn update_message_content(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+        content: MessageContent,
+    ) -> Result<Option<Message>, DbError>;
+
+    async fn delete_message(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+    ) -> Result<bool, DbError>;
 
     async fn list_messages(
         &self,

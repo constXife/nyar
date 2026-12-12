@@ -24,7 +24,8 @@ use nyar_client::{GatewayUpdate, NyarClient};
 use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
 use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent};
 use nyar_protocol::{
-    CreateChannelRequest, CreateWorkspaceRequest, GatewayEvent, SendMessageRequest,
+    CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest, GatewayEvent,
+    SendMessageRequest,
 };
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
@@ -127,6 +128,7 @@ struct App {
     sidebar_width: f32,
     in_voice: bool,
     draft_content: text_editor::Content,
+    editing_message_id: Option<EntityId>,
     composer_popover: ComposerPopover,
     attachments: Vec<String>,
     hovered_message_id: Option<EntityId>,
@@ -202,6 +204,7 @@ impl cosmic::Application for App {
                 sidebar_width: SIDEBAR_DEFAULT_WIDTH,
                 in_voice: false,
                 draft_content: text_editor::Content::with_text(&flags.initial_draft),
+                editing_message_id: None,
                 composer_popover: ComposerPopover::None,
                 attachments: Vec::new(),
                 hovered_message_id: None,
@@ -817,6 +820,50 @@ impl cosmic::Application for App {
                     );
                 }
             }
+            Message::StartEditMessage { id, body } => {
+                self.context_menu = None;
+                self.editing_message_id = Some(id);
+                self.draft_content = text_editor::Content::with_text(&body);
+            }
+            Message::CancelEditMessage => {
+                self.editing_message_id = None;
+                self.draft_content = text_editor::Content::new();
+            }
+            Message::DeleteMessage(msg_id) => {
+                self.context_menu = None;
+                let Some(ch) = self.state.active_channel() else {
+                    return Task::none();
+                };
+                let ws_id = ch.workspace_id;
+                let ch_id = ch.id;
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .delete_message(ws_id, ch_id, msg_id)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    |res| cosmic::Action::App(Message::SendFinished(res)),
+                );
+            }
+            Message::DeleteActiveChannel => {
+                let Some(ch) = self.state.active_channel() else {
+                    return Task::none();
+                };
+                let ws_id = ch.workspace_id;
+                let ch_id = ch.id;
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .delete_channel(ws_id, ch_id)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    |res| cosmic::Action::App(Message::SendFinished(res)),
+                );
+            }
             Message::InsertDraftSnippet(snippet) => {
                 self.composer_popover = ComposerPopover::None;
                 let mut text = self.draft_text();
@@ -870,6 +917,7 @@ impl cosmic::Application for App {
                 if body.is_empty() {
                     return Task::none();
                 }
+                let editing_id = self.editing_message_id.take();
                 self.draft_content = text_editor::Content::new();
                 self.attachments.clear();
 
@@ -877,20 +925,35 @@ impl cosmic::Application for App {
                 let author = self.state.username.clone();
                 return Task::perform(
                     async move {
-                        client
-                            .send_message(
-                                workspace_id,
-                                channel_id,
-                                SendMessageRequest {
-                                    author: ActorRef::ephemeral_user(author),
-                                    content: MessageContent::plaintext(body),
-                                    thread_id: None,
-                                    client_nonce: Some(EntityId::now().to_string()),
-                                },
-                            )
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
+                        if let Some(msg_id) = editing_id {
+                            client
+                                .edit_message(
+                                    workspace_id,
+                                    channel_id,
+                                    msg_id,
+                                    EditMessageRequest {
+                                        content: MessageContent::plaintext(body),
+                                    },
+                                )
+                                .await
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        } else {
+                            client
+                                .send_message(
+                                    workspace_id,
+                                    channel_id,
+                                    SendMessageRequest {
+                                        author: ActorRef::ephemeral_user(author),
+                                        content: MessageContent::plaintext(body),
+                                        thread_id: None,
+                                        client_nonce: Some(EntityId::now().to_string()),
+                                    },
+                                )
+                                .await
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        }
                     },
                     |res| cosmic::Action::App(Message::SendFinished(res)),
                 );
@@ -922,14 +985,17 @@ impl cosmic::Application for App {
                     };
                     if let Some(ref cache) = self.local_cache {
                         match &event {
-                            GatewayEvent::MessageCreated { message } => {
+                            GatewayEvent::MessageCreated { message }
+                            | GatewayEvent::MessageUpdated { message } => {
                                 let _ = cache.upsert_message(message);
                             }
                             GatewayEvent::CardUpserted { card, .. } => {
                                 let _ = cache.upsert_card(card);
                             }
                             GatewayEvent::CardActionExecuted { .. }
-                            | GatewayEvent::ReactionToggled { .. } => {}
+                            | GatewayEvent::ReactionToggled { .. }
+                            | GatewayEvent::MessageDeleted { .. }
+                            | GatewayEvent::ChannelDeleted { .. } => {}
                         }
                     }
                     self.state.apply_gateway_event(event);
@@ -1184,20 +1250,29 @@ impl App {
         .class(flat_hover_button_class(TOKENS.radius_sm))
         .on_press(Message::ToggleMembersPanel);
 
-        let header = widget::container(
-            widget::row::with_children(vec![
-                widget::column::with_children(vec![
-                    widget::text::title3(format!("#{ch_name}")).into(),
-                    muted_caption("Team updates, deploys & live incidents"),
-                ])
-                .spacing(2)
-                .into(),
-                widget::space::horizontal().into(),
-                voice_btn,
-                members_btn.into(),
+        let mut header_items: Vec<Element<'_, Message>> = vec![
+            widget::column::with_children(vec![
+                widget::text::title3(format!("#{ch_name}")).into(),
+                muted_caption("Team updates, deploys & live incidents"),
             ])
-            .spacing(10)
-            .align_y(Alignment::Center),
+            .spacing(2)
+            .into(),
+            widget::space::horizontal().into(),
+            voice_btn,
+            members_btn.into(),
+        ];
+        if self.state.channels.len() > 1 {
+            header_items.push(nyar_button(
+                "Delete",
+                BtnKind::Danger,
+                Message::DeleteActiveChannel,
+            ));
+        }
+
+        let header = widget::container(
+            widget::row::with_children(header_items)
+                .spacing(10)
+                .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .padding([0, 22]);
@@ -1272,9 +1347,21 @@ impl App {
         .width(Length::Fill)
         .padding([4, 22, 0, 22]);
 
-        col.push(widget::scrollable(msg_col).height(Length::Fill))
-            .push(composer)
-            .into()
+        col = col.push(widget::scrollable(msg_col).height(Length::Fill));
+        if self.editing_message_id.is_some() {
+            let edit_banner = widget::container(
+                widget::row::with_children(vec![
+                    tone_caption("✎ Editing message — press Enter to save", Tone::Brand),
+                    widget::space::horizontal().into(),
+                    nyar_button("Cancel", BtnKind::Subtle, Message::CancelEditMessage),
+                ])
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([0, 22]);
+            col = col.push(edit_banner);
+        }
+        col.push(composer).into()
     }
 
     fn view_thread_center(&self, title: &str, entity_key: Option<&str>) -> Element<'_, Message> {

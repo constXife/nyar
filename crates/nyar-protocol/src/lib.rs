@@ -3,8 +3,8 @@ pub mod gateway;
 pub mod webhook;
 
 pub use chat::{
-    CreateChannelRequest, CreateWorkspaceRequest, ReactionSummary, SendMessageRequest,
-    ToggleReactionRequest,
+    CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest, ReactionSummary,
+    SendMessageRequest, ToggleReactionRequest,
 };
 pub use gateway::{ClientFrame, GatewayEvent, ServerFrame};
 pub use webhook::{CardActionCallback, ExecuteCardActionRequest, UpsertCardRequest};

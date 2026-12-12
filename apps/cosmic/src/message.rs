@@ -214,6 +214,13 @@ pub enum Message {
         message_id: EntityId,
         emoji: String,
     },
+    StartEditMessage {
+        id: EntityId,
+        body: String,
+    },
+    CancelEditMessage,
+    DeleteMessage(EntityId),
+    DeleteActiveChannel,
     SendMessage,
     SendFinished(Result<(), String>),
     CardActionClicked(String),

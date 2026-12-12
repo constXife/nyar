@@ -6,8 +6,8 @@ use futures_util::{SinkExt, StreamExt};
 use nyar_core::{Channel, EntityId, LiveCard, Message, SearchHit, User, Workspace};
 use nyar_protocol::{
     CardActionCallback, ClientFrame, CreateChannelRequest, CreateWorkspaceRequest,
-    ExecuteCardActionRequest, GatewayEvent, ReactionSummary, SendMessageRequest, ServerFrame,
-    ToggleReactionRequest, UpsertCardRequest,
+    EditMessageRequest, ExecuteCardActionRequest, GatewayEvent, ReactionSummary,
+    SendMessageRequest, ServerFrame, ToggleReactionRequest, UpsertCardRequest,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -241,6 +241,22 @@ impl NyarClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn delete_channel(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<(), ClientError> {
+        let _ = self
+            .auth(self.http.delete(format!(
+                "{}/v1/workspaces/{workspace_id}/channels/{channel_id}",
+                self.base_url
+            )))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     pub async fn list_messages(
         &self,
         workspace_id: EntityId,
@@ -274,6 +290,42 @@ impl NyarClient {
             .await?
             .error_for_status()?;
         Ok(resp.json().await?)
+    }
+
+    pub async fn edit_message(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+        req: EditMessageRequest,
+    ) -> Result<Message, ClientError> {
+        let resp = self
+            .auth(self.http.patch(format!(
+                "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/messages/{message_id}",
+                self.base_url
+            )))
+            .json(&req)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn delete_message(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+    ) -> Result<(), ClientError> {
+        let _ = self
+            .auth(self.http.delete(format!(
+                "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/messages/{message_id}",
+                self.base_url
+            )))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 
     pub async fn list_channel_reactions(

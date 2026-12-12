@@ -84,6 +84,29 @@ impl AppState {
                 self.cards_by_key
                     .insert(card.entity_key.clone(), CardEntry { card, attention });
             }
+            GatewayEvent::MessageUpdated { message } => {
+                if let Some(list) = self.messages_by_channel.get_mut(&message.channel_id)
+                    && let Some(existing) = list.iter_mut().find(|m| m.id == message.id)
+                {
+                    *existing = message;
+                }
+            }
+            GatewayEvent::MessageDeleted {
+                channel_id,
+                message_id,
+                ..
+            } => {
+                if let Some(list) = self.messages_by_channel.get_mut(&channel_id) {
+                    list.retain(|m| m.id != message_id);
+                }
+            }
+            GatewayEvent::ChannelDeleted { channel_id, .. } => {
+                self.channels.retain(|c| c.id != channel_id);
+                self.messages_by_channel.remove(&channel_id);
+                if self.active_channel_id == Some(channel_id) {
+                    self.active_channel_id = self.channels.first().map(|c| c.id);
+                }
+            }
             GatewayEvent::CardActionExecuted { .. } | GatewayEvent::ReactionToggled { .. } => {}
         }
     }

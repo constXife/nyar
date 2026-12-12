@@ -26,8 +26,9 @@ use nyar_db::{
 };
 use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
-    CardActionCallback, CreateChannelRequest, CreateWorkspaceRequest, ExecuteCardActionRequest,
-    GatewayEvent, ReactionSummary, SendMessageRequest, ToggleReactionRequest, UpsertCardRequest,
+    CardActionCallback, CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest,
+    ExecuteCardActionRequest, GatewayEvent, ReactionSummary, SendMessageRequest,
+    ToggleReactionRequest, UpsertCardRequest,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -346,8 +347,16 @@ pub fn router(services: ServerServices) -> Router {
             get(list_channels).post(create_channel),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/channels/{channel_id}",
+            axum::routing::delete(delete_channel),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/channels/{channel_id}/messages",
             get(list_messages).post(send_message),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/channels/{channel_id}/messages/{message_id}",
+            axum::routing::patch(edit_message).delete(delete_message),
         )
         .route(
             "/v1/workspaces/{workspace_id}/channels/{channel_id}/reactions",
@@ -986,6 +995,52 @@ async fn create_channel(
         })
 }
 
+async fn delete_channel(
+    headers: HeaderMap,
+    Path((workspace_id, channel_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ch_id = EntityId::from_uuid(channel_id);
+    state
+        .authorize(&headers, ws_id, Permissions::MANAGE_CHANNELS, Some(ch_id))
+        .await?;
+
+    let deleted = state
+        .services
+        .chat
+        .delete_channel(ws_id, ch_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !deleted {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    let payload = GatewayEvent::ChannelDeleted {
+        workspace_id: ws_id,
+        channel_id: ch_id,
+    };
+    if let Ok(payload_json) = serde_json::to_string(&payload)
+        && let Ok(rec) = state
+            .services
+            .events
+            .append_workspace_event(ws_id, "channel_deleted", payload_json)
+            .await
+    {
+        state
+            .services
+            .bus
+            .publish(SequencedEvent {
+                workspace_id: ws_id,
+                seq: rec.seq,
+                payload,
+            })
+            .await;
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_messages(
     headers: HeaderMap,
     Path((workspace_id, channel_id)): Path<(Uuid, Uuid)>,
@@ -1014,16 +1069,23 @@ async fn send_message(
 ) -> Result<(StatusCode, Json<Message>), StatusCode> {
     let ws_id = EntityId::from_uuid(workspace_id);
     let ch_id = EntityId::from_uuid(channel_id);
-    state
+    let ctx = state
         .authorize(&headers, ws_id, Permissions::SEND_MESSAGES, Some(ch_id))
         .await?;
+
+    // Stamp authenticated actor for real users/apps to prevent handle spoofing;
+    // allow req.author only for DevAuthProvider's ephemeral default actor.
+    let author = match &ctx.actor {
+        ActorRef::User { id, .. } if id.as_uuid().is_nil() => req.author,
+        _ => ctx.actor,
+    };
 
     let msg = Message {
         id: EntityId::now(),
         workspace_id: ws_id,
         channel_id: ch_id,
         thread_id: req.thread_id,
-        author: req.author,
+        author,
         content: req.content,
         client_nonce: req.client_nonce,
         created_at: Utc::now(),
@@ -1061,6 +1123,130 @@ async fn send_message(
     }
 
     Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn edit_message(
+    headers: HeaderMap,
+    Path((workspace_id, channel_id, message_id)): Path<(Uuid, Uuid, Uuid)>,
+    State(state): State<AppState>,
+    Json(req): Json<EditMessageRequest>,
+) -> Result<Json<Message>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ch_id = EntityId::from_uuid(channel_id);
+    let msg_id = EntityId::from_uuid(message_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::SEND_MESSAGES, Some(ch_id))
+        .await?;
+
+    let existing = state
+        .services
+        .chat
+        .get_message(ws_id, ch_id, msg_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let is_dev_ephemeral = matches!(&ctx.actor, ActorRef::User { id, .. } if id.as_uuid().is_nil());
+    if !is_dev_ephemeral && existing.author.actor_key() != ctx.actor.actor_key() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let updated = state
+        .services
+        .chat
+        .update_message_content(ws_id, ch_id, msg_id, req.content)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let payload = GatewayEvent::MessageUpdated {
+        message: updated.clone(),
+    };
+    if let Ok(payload_json) = serde_json::to_string(&payload)
+        && let Ok(rec) = state
+            .services
+            .events
+            .append_workspace_event(ws_id, "message_updated", payload_json)
+            .await
+    {
+        state
+            .services
+            .bus
+            .publish(SequencedEvent {
+                workspace_id: ws_id,
+                seq: rec.seq,
+                payload,
+            })
+            .await;
+    }
+
+    Ok(Json(updated))
+}
+
+async fn delete_message(
+    headers: HeaderMap,
+    Path((workspace_id, channel_id, message_id)): Path<(Uuid, Uuid, Uuid)>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ch_id = EntityId::from_uuid(channel_id);
+    let msg_id = EntityId::from_uuid(message_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, Some(ch_id))
+        .await?;
+
+    let existing = state
+        .services
+        .chat
+        .get_message(ws_id, ch_id, msg_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let is_author = existing.author.actor_key() == ctx.actor.actor_key();
+    let is_mod_or_admin = state
+        .services
+        .authorizer
+        .authorize(&ctx, ws_id, Permissions::MANAGE_CHANNELS, Some(ch_id))
+        .await;
+    if !is_author && !is_mod_or_admin {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let deleted = state
+        .services
+        .chat
+        .delete_message(ws_id, ch_id, msg_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !deleted {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    let payload = GatewayEvent::MessageDeleted {
+        workspace_id: ws_id,
+        channel_id: ch_id,
+        message_id: msg_id,
+    };
+    if let Ok(payload_json) = serde_json::to_string(&payload)
+        && let Ok(rec) = state
+            .services
+            .events
+            .append_workspace_event(ws_id, "message_deleted", payload_json)
+            .await
+    {
+        state
+            .services
+            .bus
+            .publish(SequencedEvent {
+                workspace_id: ws_id,
+                seq: rec.seq,
+                payload,
+            })
+            .await;
+    }
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_channel_reactions(
@@ -2450,5 +2636,178 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owner_send.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn message_edit_delete_and_channel_delete_enforce_author_and_admin_rbac() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let ws_id = store.ensure_default_workspace().await.unwrap();
+        let channels = store.list_channels(ws_id).await.unwrap();
+        let general_id = channels[0].id;
+
+        let services = ServerServices::from_store(store.clone())
+            .with_auth(Arc::new(DbAuthProvider::new(store.clone())))
+            .with_authorizer(Arc::new(DbAuthorizer::new(store)));
+
+        let app = router(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        let owner: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "owner",
+                "password": "owner-strong-password"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "password": "alice-strong-password"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bob: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "bob",
+                "password": "bob-strong-password-1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Alice sends a message
+        let msg: Message = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/messages"
+            ))
+            .bearer_auth(&alice.access_token)
+            .json(&SendMessageRequest {
+                author: ActorRef::ephemeral_user("spoofed"),
+                content: MessageContent::plaintext("initial text"),
+                thread_id: None,
+                client_nonce: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        // Server stamps authenticated author, ignoring spoofed handle
+        assert_eq!(msg.author.display_name(), "alice");
+
+        // Bob cannot edit or delete Alice's message -> 403
+        let bob_edit = http
+            .patch(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/messages/{}",
+                msg.id
+            ))
+            .bearer_auth(&bob.access_token)
+            .json(&EditMessageRequest {
+                content: MessageContent::plaintext("hacked"),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_edit.status(), StatusCode::FORBIDDEN);
+
+        let bob_del = http
+            .delete(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/messages/{}",
+                msg.id
+            ))
+            .bearer_auth(&bob.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_del.status(), StatusCode::FORBIDDEN);
+
+        // Alice edits her own message -> 200
+        let edited: Message = http
+            .patch(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/messages/{}",
+                msg.id
+            ))
+            .bearer_auth(&alice.access_token)
+            .json(&EditMessageRequest {
+                content: MessageContent::plaintext("edited text"),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(edited.content.as_plaintext(), Some("edited text"));
+
+        // Owner (workspace admin) can delete Alice's message -> 204
+        let owner_del = http
+            .delete(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{general_id}/messages/{}",
+                msg.id
+            ))
+            .bearer_auth(&owner.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_del.status(), StatusCode::NO_CONTENT);
+
+        // Bob cannot delete a channel (403), Owner can (204)
+        let ch2: Channel = http
+            .post(format!("http://{addr}/v1/workspaces/{ws_id}/channels"))
+            .bearer_auth(&owner.access_token)
+            .json(&CreateChannelRequest {
+                name: "temp-room".into(),
+                kind: nyar_core::ChannelKind::Text,
+                encrypted: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let bob_del_ch = http
+            .delete(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{}",
+                ch2.id
+            ))
+            .bearer_auth(&bob.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_del_ch.status(), StatusCode::FORBIDDEN);
+
+        let owner_del_ch = http
+            .delete(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{}",
+                ch2.id
+            ))
+            .bearer_auth(&owner.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_del_ch.status(), StatusCode::NO_CONTENT);
     }
 }

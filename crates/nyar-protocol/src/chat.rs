@@ -31,6 +31,11 @@ pub struct SendMessageRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditMessageRequest {
+    pub content: MessageContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToggleReactionRequest {
     pub emoji: String,
 }

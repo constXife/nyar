@@ -369,6 +369,21 @@ impl ChatStore for SqliteStore {
         .transpose()
     }
 
+    async fn delete_channel(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<bool, DbError> {
+        let affected = sqlx::query("DELETE FROM channels WHERE workspace_id = ?1 AND id = ?2")
+            .bind(workspace_id.to_string())
+            .bind(channel_id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+
     async fn append_message(&self, message: Message) -> Result<Message, DbError> {
         let channel = self
             .get_channel(message.workspace_id, message.channel_id)
@@ -426,6 +441,117 @@ impl ChatStore for SqliteStore {
         .map_err(map_sqlx)?;
 
         Ok(message)
+    }
+
+    async fn get_message(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+    ) -> Result<Option<Message>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+             FROM messages
+             WHERE workspace_id = ?1 AND channel_id = ?2 AND id = ?3",
+        )
+        .bind(workspace_id.to_string())
+        .bind(channel_id.to_string())
+        .bind(message_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        row.as_ref().map(decode_message_row).transpose()
+    }
+
+    async fn update_message_content(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+        content: MessageContent,
+    ) -> Result<Option<Message>, DbError> {
+        let content_json =
+            serde_json::to_string(&content).map_err(|e| DbError::Internal(e.to_string()))?;
+        let plaintext_body = content.as_plaintext().map(str::to_string);
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let affected = sqlx::query(
+            "UPDATE messages SET content_json = ?1, plaintext_body = ?2
+             WHERE workspace_id = ?3 AND channel_id = ?4 AND id = ?5",
+        )
+        .bind(&content_json)
+        .bind(&plaintext_body)
+        .bind(workspace_id.to_string())
+        .bind(channel_id.to_string())
+        .bind(message_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+
+        if affected == 0 {
+            tx.rollback().await.map_err(map_sqlx)?;
+            return Ok(None);
+        }
+
+        // Refresh FTS5 row for plaintext edits.
+        sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
+            .bind(message_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+
+        let row = sqlx::query(
+            "SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+             FROM messages
+             WHERE workspace_id = ?1 AND channel_id = ?2 AND id = ?3",
+        )
+        .bind(workspace_id.to_string())
+        .bind(channel_id.to_string())
+        .bind(message_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let updated = decode_message_row(&row)?;
+
+        if let Some(body) = plaintext_body {
+            sqlx::query(
+                "INSERT INTO messages_fts(message_id, workspace_id, channel_id, author_name, body, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .bind(updated.id.to_string())
+            .bind(updated.workspace_id.to_string())
+            .bind(updated.channel_id.to_string())
+            .bind(updated.author.display_name())
+            .bind(body)
+            .bind(updated.created_at.to_rfc3339())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
+
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some(updated))
+    }
+
+    async fn delete_message(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        message_id: EntityId,
+    ) -> Result<bool, DbError> {
+        let affected = sqlx::query(
+            "DELETE FROM messages WHERE workspace_id = ?1 AND channel_id = ?2 AND id = ?3",
+        )
+        .bind(workspace_id.to_string())
+        .bind(channel_id.to_string())
+        .bind(message_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        Ok(affected > 0)
     }
 
     async fn list_messages(

@@ -232,7 +232,21 @@ fn view_message_context_menu(msg: &ChatMessage) -> Element<'_, Message> {
     let menu_col = widget::column::with_children(vec![
         widget::container(emoji_strip).padding([2, 2]).into(),
         h_hairline(),
-        context_menu_item("↩", "Reply", false, Message::OpenMessageThread(body_text)),
+        context_menu_item(
+            "↩",
+            "Reply",
+            false,
+            Message::OpenMessageThread(body_text.clone()),
+        ),
+        context_menu_item(
+            "✎",
+            "Edit",
+            false,
+            Message::StartEditMessage {
+                id: msg_id,
+                body: body_text,
+            },
+        ),
         context_menu_item(
             "◉",
             "Live Card",
@@ -258,12 +272,7 @@ fn view_message_context_menu(msg: &ChatMessage) -> Element<'_, Message> {
             Message::CardActionClicked("Copied".into()),
         ),
         h_hairline(),
-        context_menu_item(
-            "✕",
-            "Delete",
-            true,
-            Message::CardActionClicked("Deleted".into()),
-        ),
+        context_menu_item("✕", "Delete", true, Message::DeleteMessage(msg_id)),
     ])
     .spacing(4);
 
