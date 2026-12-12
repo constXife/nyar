@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/nyar-core",
+  "crates/nyar-crypto",
   "crates/nyar-protocol",
   "crates/nyar-db",
   "crates/nyar-pipeline",
@@ -22,6 +23,7 @@ repository = "https://github.com/constxife/nyar"
 
 [workspace.dependencies]
 nyar-core = { path = "crates/nyar-core" }
+nyar-crypto = { path = "crates/nyar-crypto" }
 nyar-protocol = { path = "crates/nyar-protocol" }
 nyar-db = { path = "crates/nyar-db" }
 nyar-pipeline = { path = "crates/nyar-pipeline" }
@@ -31,16 +33,21 @@ nyar-ui-core = { path = "crates/nyar-ui-core" }
 
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+chacha20poly1305 = { version = "0.10", features = ["rand_core"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+hex = "0.4"
+hmac = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.26"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7", "serde"] }

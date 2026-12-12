@@ -1,0 +1,13 @@
+[package]
+name = "nyar-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+chacha20poly1305.workspace = true
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

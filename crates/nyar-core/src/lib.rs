@@ -4,6 +4,7 @@ pub mod channel;
 pub mod event;
 pub mod id;
 pub mod identity;
+pub mod rbac;
 
 pub use attention::{AlertEvent, AttentionLevel};
 pub use card::{CardAction, CardMetric, CardPhase, CardStatus, LiveCard, PhaseState};
@@ -14,6 +15,7 @@ pub use identity::{
     ActorRef, App, AppCapability, AppInstallation, MemberStatus, Role, User, UserIdentity,
     WorkspaceMember,
 };
+pub use rbac::{AuthContext, ChannelOverride, Permissions, evaluate_rbac};
 
 #[cfg(test)]
 mod tests {

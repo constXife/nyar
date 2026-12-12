@@ -1,16 +1,21 @@
+pub mod auth;
+pub mod blob;
 pub mod bus;
 pub mod gateway;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use nyar_core::{AttentionLevel, Channel, EntityId, LiveCard, Message, SearchHit, Workspace};
+use nyar_core::{
+    AttentionLevel, Channel, EntityId, LiveCard, Message, Permissions, SearchHit, Workspace,
+};
 use nyar_db::{
     CardStore, ChatStore, DbError, EventLogStore, InMemoryStore, SearchStore, SqliteStore,
     WorkspaceStore,
@@ -23,6 +28,8 @@ use nyar_protocol::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::auth::{AuthProvider, Authorizer, DefaultAuthorizer, DevAuthProvider};
+use crate::blob::{BlobError, BlobMeta, BlobStorage, InMemoryBlobStorage, LocalFsBlobStorage};
 use crate::bus::{EventBus, InMemoryEventBus, SequencedEvent};
 
 #[derive(Debug, Clone)]
@@ -39,8 +46,8 @@ impl Default for ServerConfig {
 }
 
 /// Composable, object-safe service container for `nyar-server`.
-/// Allows Cloud/EE distributions to swap individual seams (`search`, `bus`, `triage`, etc.)
-/// without altering router signatures or forking core handlers.
+/// Allows Cloud/EE distributions to swap individual seams (`auth`, `authorizer`, `blobs`,
+/// `search`, `bus`, `triage`) without altering router signatures or forking core handlers.
 #[derive(Clone)]
 pub struct ServerServices {
     pub workspaces: Arc<dyn WorkspaceStore>,
@@ -50,6 +57,9 @@ pub struct ServerServices {
     pub search: Arc<dyn SearchStore>,
     pub bus: Arc<dyn EventBus>,
     pub triage: Arc<dyn TriageHook>,
+    pub auth: Arc<dyn AuthProvider>,
+    pub authorizer: Arc<dyn Authorizer>,
+    pub blobs: Arc<dyn BlobStorage>,
 }
 
 impl ServerServices {
@@ -65,6 +75,9 @@ impl ServerServices {
             search: store,
             bus: Arc::new(InMemoryEventBus::default()),
             triage: Arc::new(DefaultTriageHook),
+            auth: Arc::new(DevAuthProvider),
+            authorizer: Arc::new(DefaultAuthorizer),
+            blobs: Arc::new(InMemoryBlobStorage::default()),
         }
     }
 
@@ -82,12 +95,53 @@ impl ServerServices {
         self.search = search;
         self
     }
+
+    pub fn with_auth(mut self, auth: Arc<dyn AuthProvider>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
+        self.authorizer = authorizer;
+        self
+    }
+
+    pub fn with_blobs(mut self, blobs: Arc<dyn BlobStorage>) -> Self {
+        self.blobs = blobs;
+        self
+    }
 }
 
 #[derive(Clone)]
 struct AppState {
     services: ServerServices,
     pipeline: Arc<Pipeline>,
+}
+
+impl AppState {
+    async fn authorize(
+        &self,
+        headers: &HeaderMap,
+        workspace_id: EntityId,
+        required_perm: u64,
+        channel_id: Option<EntityId>,
+    ) -> Result<(), StatusCode> {
+        let ctx = self
+            .services
+            .auth
+            .authenticate(headers)
+            .await
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if !self
+            .services
+            .authorizer
+            .authorize(&ctx, workspace_id, required_perm, channel_id)
+            .await
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -141,6 +195,11 @@ pub fn router(services: ServerServices) -> Router {
             get(list_cards).post(upsert_card),
         )
         .route("/v1/workspaces/{workspace_id}/search", get(search_messages))
+        .route("/v1/workspaces/{workspace_id}/blobs", post(upload_blob))
+        .route(
+            "/v1/workspaces/{workspace_id}/blobs/{sha256}",
+            get(download_blob),
+        )
         .with_state(state)
 }
 
@@ -155,8 +214,15 @@ async fn ws_gateway(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
 }
 
 async fn list_workspaces(
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Workspace>>, StatusCode> {
+    let _ = state
+        .services
+        .auth
+        .authenticate(&headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
     state
         .services
         .workspaces
@@ -167,9 +233,16 @@ async fn list_workspaces(
 }
 
 async fn create_workspace(
+    headers: HeaderMap,
     State(state): State<AppState>,
     Json(req): Json<CreateWorkspaceRequest>,
 ) -> Result<(StatusCode, Json<Workspace>), StatusCode> {
+    let _ = state
+        .services
+        .auth
+        .authenticate(&headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
     let ws = Workspace {
         id: EntityId::now(),
         slug: req.slug,
@@ -189,26 +262,36 @@ async fn create_workspace(
 }
 
 async fn list_channels(
+    headers: HeaderMap,
     Path(workspace_id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Channel>>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
     state
         .services
         .chat
-        .list_channels(EntityId::from_uuid(workspace_id))
+        .list_channels(ws_id)
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn create_channel(
+    headers: HeaderMap,
     Path(workspace_id): Path<Uuid>,
     State(state): State<AppState>,
     Json(req): Json<CreateChannelRequest>,
 ) -> Result<(StatusCode, Json<Channel>), StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::MANAGE_CHANNELS, None)
+        .await?;
     let channel = Channel {
         id: EntityId::now(),
-        workspace_id: EntityId::from_uuid(workspace_id),
+        workspace_id: ws_id,
         name: req.name,
         kind: req.kind,
         encrypted: req.encrypted,
@@ -228,33 +311,41 @@ async fn create_channel(
 }
 
 async fn list_messages(
+    headers: HeaderMap,
     Path((workspace_id, channel_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<ListMessagesQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Message>>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ch_id = EntityId::from_uuid(channel_id);
+    state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, Some(ch_id))
+        .await?;
     state
         .services
         .chat
-        .list_messages(
-            EntityId::from_uuid(workspace_id),
-            EntityId::from_uuid(channel_id),
-            query.limit.clamp(1, 200),
-        )
+        .list_messages(ws_id, ch_id, query.limit.clamp(1, 200))
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn send_message(
+    headers: HeaderMap,
     Path((workspace_id, channel_id)): Path<(Uuid, Uuid)>,
     State(state): State<AppState>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<(StatusCode, Json<Message>), StatusCode> {
     let ws_id = EntityId::from_uuid(workspace_id);
+    let ch_id = EntityId::from_uuid(channel_id);
+    state
+        .authorize(&headers, ws_id, Permissions::SEND_MESSAGES, Some(ch_id))
+        .await?;
+
     let msg = Message {
         id: EntityId::now(),
         workspace_id: ws_id,
-        channel_id: EntityId::from_uuid(channel_id),
+        channel_id: ch_id,
         thread_id: req.thread_id,
         author: req.author,
         content: req.content,
@@ -297,24 +388,39 @@ async fn send_message(
 }
 
 async fn list_cards(
+    headers: HeaderMap,
     Path(workspace_id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<LiveCard>>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
     state
         .services
         .cards
-        .list_cards(EntityId::from_uuid(workspace_id))
+        .list_cards(ws_id)
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn upsert_card(
+    headers: HeaderMap,
     Path(workspace_id): Path<Uuid>,
     State(state): State<AppState>,
     Json(req): Json<UpsertCardRequest>,
 ) -> Result<Json<UpsertCardResponse>, StatusCode> {
     let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(
+            &headers,
+            ws_id,
+            Permissions::UPSERT_CARDS,
+            Some(req.channel_id),
+        )
+        .await?;
+
     let (card, decision) = state
         .pipeline
         .upsert_card(ws_id, req)
@@ -350,21 +456,58 @@ async fn upsert_card(
 }
 
 async fn search_messages(
+    headers: HeaderMap,
     Path(workspace_id): Path<Uuid>,
     Query(query): Query<SearchQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<SearchHit>>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
     state
         .services
         .search
-        .search_messages(
-            EntityId::from_uuid(workspace_id),
-            &query.q,
-            query.limit.clamp(1, 100),
-        )
+        .search_messages(ws_id, &query.q, query.limit.clamp(1, 100))
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn upload_blob(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<BlobMeta>), StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::UPLOAD_BLOBS, None)
+        .await?;
+    state
+        .services
+        .blobs
+        .put(ws_id, body.to_vec())
+        .await
+        .map(|meta| (StatusCode::CREATED, Json(meta)))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn download_blob(
+    headers: HeaderMap,
+    Path((workspace_id, sha256)): Path<(Uuid, String)>,
+    State(state): State<AppState>,
+) -> Result<Bytes, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
+    match state.services.blobs.get(ws_id, &sha256).await {
+        Ok(Some(bytes)) => Ok(Bytes::from(bytes)),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(BlobError::InvalidDigest) => Err(StatusCode::BAD_REQUEST),
+        Err(BlobError::Io(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
@@ -375,6 +518,8 @@ pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
     } else {
         let db_url = std::env::var("NYAR_DB_URL")
             .unwrap_or_else(|_| "sqlite://nyar.db?mode=rwc".to_string());
+        let blobs_dir =
+            std::env::var("NYAR_BLOBS_DIR").unwrap_or_else(|_| "./data/blobs".to_string());
         let store = Arc::new(
             SqliteStore::connect(&db_url)
                 .await
@@ -384,8 +529,8 @@ pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
             .ensure_default_workspace()
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        tracing::info!(%db_url, %ws_id, "connected SQLite store");
-        ServerServices::from_store(store)
+        tracing::info!(%db_url, %blobs_dir, %ws_id, "connected SQLite store and LocalFsBlobStorage");
+        ServerServices::from_store(store).with_blobs(Arc::new(LocalFsBlobStorage::new(blobs_dir)))
     };
 
     let app = router(services);
@@ -396,12 +541,15 @@ pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use futures_util::StreamExt;
-    use nyar_core::{ActorRef, AttentionLevel, CardStatus, MessageContent};
+    use std::collections::HashMap;
+
+    use futures_util::{SinkExt, StreamExt};
+    use nyar_core::{ActorRef, AttentionLevel, AuthContext, CardStatus, MessageContent};
     use nyar_protocol::{ClientFrame, GatewayEvent, ServerFrame};
     use tokio_tungstenite::connect_async;
 
     use super::*;
+    use crate::auth::StaticTokenAuthProvider;
 
     #[tokio::test]
     async fn chat_and_live_card_stream_over_gateway() {
@@ -499,12 +647,34 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
 
+        // Verify Blob upload + download roundtrip
+        let blob_meta: BlobMeta = http
+            .post(format!("http://{addr}/v1/workspaces/{workspace_id}/blobs"))
+            .body(b"grafana-screenshot-bytes".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let fetched = http
+            .get(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/blobs/{}",
+                blob_meta.sha256
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(fetched.as_ref(), b"grafana-screenshot-bytes");
+
         // Verify Gateway RESUME replays events from SQLite event_log
         let (mut ws2, _) = connect_async(format!("ws://{addr}/v1/gateway"))
             .await
             .expect("connect gateway 2");
         let _ = ws2.next().await.unwrap().unwrap(); // Ready
-        use futures_util::SinkExt;
         ws2.send(tokio_tungstenite::tungstenite::Message::Text(
             serde_json::to_string(&ClientFrame::Resume {
                 session_id: "s1".into(),
@@ -526,5 +696,84 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn enforces_auth_401_and_narrowed_token_403() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let ws_id = store.ensure_default_workspace().await.unwrap();
+        let ch_id = store.list_channels(ws_id).await.unwrap()[0].id;
+
+        let mut tokens = HashMap::new();
+        tokens.insert(
+            "cards-only-token".to_string(),
+            AuthContext {
+                actor: ActorRef::App {
+                    app_id: EntityId::now(),
+                    installation_id: EntityId::now(),
+                    name: "ci-bot".into(),
+                    delegated_by: None,
+                },
+                workspace_id: Some(ws_id),
+                role_ids: vec![],
+                token_scopes: Some(Permissions::UPSERT_CARDS),
+                allowed_channels: Some(vec![ch_id]),
+            },
+        );
+
+        let services = ServerServices::from_store(store)
+            .with_auth(Arc::new(StaticTokenAuthProvider::new(tokens)));
+        let app = router(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        // Missing token -> 401
+        let unauth = http
+            .get(format!("http://{addr}/v1/workspaces/{ws_id}/channels"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Narrowed App token cannot send messages -> 403
+        let forbidden = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{ch_id}/messages"
+            ))
+            .bearer_auth("cards-only-token")
+            .json(&SendMessageRequest {
+                author: ActorRef::ephemeral_user("ci-bot"),
+                content: MessageContent::plaintext("should fail"),
+                thread_id: None,
+                client_nonce: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Same narrowed App token CAN upsert a LiveCard -> 200
+        let ok = http
+            .post(format!("http://{addr}/v1/workspaces/{ws_id}/cards"))
+            .bearer_auth("cards-only-token")
+            .json(&UpsertCardRequest {
+                entity_key: "deploy:ci:1".into(),
+                channel_id: ch_id,
+                title: "CI Build".into(),
+                status: CardStatus::Running,
+                phases: vec![],
+                metrics: vec![],
+                actions: vec![],
+                pinned: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
     }
 }
