@@ -346,6 +346,17 @@ fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message>
             "Notifications & alerts",
             Message::CardActionClicked(format!("Notification prefs for {}", ws.name)),
         ),
+        h_hairline(),
+        widget::button::custom(
+            widget::container(tone_caption("Sign out", Tone::Danger))
+                .width(Length::Fill)
+                .padding([8, 10]),
+        )
+        .width(Length::Fill)
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_sm))
+        .on_press(Message::SignOut)
+        .into(),
     ])
     .spacing(8);
 

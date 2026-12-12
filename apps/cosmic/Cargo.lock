@@ -3610,6 +3610,8 @@ dependencies = [
  "nyar-protocol",
  "nyar-ui-core",
  "png 0.17.16",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

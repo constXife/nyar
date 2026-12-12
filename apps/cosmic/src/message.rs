@@ -134,10 +134,11 @@ pub enum Message {
     AuthTokenPasteChanged(String),
     AuthSubmit,
     AuthStartOidc,
-    AuthOidcUrlReady(Result<String, String>),
+    AuthOidcCompleted(Result<(String, String), String>),
     AuthApplyPastedToken,
     AuthSucceeded(AuthSessionResponse),
     AuthFailed(String),
+    SignOut,
     Bootstrapped {
         channels: Vec<Channel>,
         cards: Vec<LiveCard>,

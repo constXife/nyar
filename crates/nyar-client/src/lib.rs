@@ -155,12 +155,20 @@ impl NyarClient {
     }
 
     pub async fn oidc_start(&self) -> Result<OidcStartInfo, ClientError> {
-        let resp = self
+        self.oidc_start_with_port(None).await
+    }
+
+    pub async fn oidc_start_with_port(
+        &self,
+        desktop_port: Option<u16>,
+    ) -> Result<OidcStartInfo, ClientError> {
+        let mut req = self
             .http
-            .get(format!("{}/v1/auth/oidc/start", self.base_url))
-            .send()
-            .await?
-            .error_for_status()?;
+            .get(format!("{}/v1/auth/oidc/start", self.base_url));
+        if let Some(port) = desktop_port {
+            req = req.query(&[("desktop_port", port.to_string())]);
+        }
+        let resp = req.send().await?.error_for_status()?;
         Ok(resp.json().await?)
     }
 

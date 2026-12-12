@@ -18,4 +18,6 @@ nyar-core = { path = "../../crates/nyar-core" }
 nyar-protocol = { path = "../../crates/nyar-protocol" }
 nyar-ui-core = { path = "../../crates/nyar-ui-core" }
 png = "0.17"
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }

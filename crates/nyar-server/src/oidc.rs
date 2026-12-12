@@ -74,6 +74,7 @@ struct DiscoveryDocument {
 #[derive(Debug, Clone)]
 struct PendingAuthState {
     code_verifier: String,
+    desktop_port: Option<u16>,
     expires_at: DateTime<Utc>,
 }
 
@@ -147,11 +148,17 @@ impl OidcAdapter {
     }
 
     /// Generates an Authorization Code + PKCE (S256) redirect URL and stores single-use CSRF state.
-    pub async fn start_login(&self) -> Result<OidcStartResponse, OidcError> {
+    /// When `desktop_port` is set (non-privileged loopback port >= 1024), the callback redirects
+    /// the browser to `http://127.0.0.1:{desktop_port}/callback` for 1-click native desktop sign-in.
+    pub async fn start_login(
+        &self,
+        desktop_port: Option<u16>,
+    ) -> Result<OidcStartResponse, OidcError> {
         let doc = self.discover().await?;
         let state = nyar_crypto::generate_prefixed_token("");
         let code_verifier = nyar_crypto::generate_prefixed_token("");
         let code_challenge = pkce_s256_challenge(&code_verifier);
+        let validated_port = desktop_port.filter(|&p| p >= 1024);
 
         // Prune expired states and insert the new single-use state (10-minute TTL).
         let now = Utc::now();
@@ -162,6 +169,7 @@ impl OidcAdapter {
                 state.clone(),
                 PendingAuthState {
                     code_verifier,
+                    desktop_port: validated_port,
                     expires_at: now + Duration::minutes(10),
                 },
             );
@@ -185,11 +193,12 @@ impl OidcAdapter {
     }
 
     /// Consumes single-use `state`, exchanges `code` + PKCE `code_verifier`, and fetches `/userinfo`.
+    /// Returns `(userinfo, desktop_port)` so native desktop clients can receive a loopback redirect.
     pub async fn exchange_callback(
         &self,
         code: &str,
         state: &str,
-    ) -> Result<OidcUserInfo, OidcError> {
+    ) -> Result<(OidcUserInfo, Option<u16>), OidcError> {
         let pending = self
             .pending_states
             .write()
@@ -238,7 +247,7 @@ impl OidcAdapter {
             .await
             .map_err(|e| OidcError::Upstream(e.to_string()))?;
 
-        Ok(userinfo)
+        Ok((userinfo, pending.desktop_port))
     }
 }
 

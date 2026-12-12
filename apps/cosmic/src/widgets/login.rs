@@ -202,7 +202,7 @@ pub fn view_login_screen<'a>(form: &'a LoginFormState) -> Element<'a, Message> {
 
         if form.oidc_pending_url.is_some() {
             fields.push(muted_caption(
-                "Browser opened for SSO. Paste the returned nyar_sess_ token below:",
+                "Waiting for browser sign-in... (or paste nyar_sess_ token below):",
             ));
             fields.push(
                 widget::row::with_children(vec![

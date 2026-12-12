@@ -288,6 +288,12 @@ struct UpsertChannelOverrideRequest {
 }
 
 #[derive(Deserialize)]
+struct OidcStartQuery {
+    #[serde(default)]
+    desktop_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
 struct OidcCallbackQuery {
     code: String,
     state: String,
@@ -566,6 +572,7 @@ async fn auth_me(
 async fn oidc_start(
     OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
+    Query(query): Query<OidcStartQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<OidcStartResponse>, Response> {
     let ip = state.services.rate_limiter.client_ip(peer, &headers);
@@ -578,7 +585,7 @@ async fn oidc_start(
         .oidc
         .as_ref()
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-    oidc.start_login()
+    oidc.start_login(query.desktop_port)
         .await
         .map(Json)
         .map_err(|_| StatusCode::BAD_GATEWAY.into_response())
@@ -587,9 +594,9 @@ async fn oidc_start(
 async fn oidc_callback(
     Query(query): Query<OidcCallbackQuery>,
     State(state): State<AppState>,
-) -> Result<Json<AuthTokenResponse>, StatusCode> {
+) -> Result<Response, StatusCode> {
     let oidc = state.services.oidc.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let info = oidc
+    let (info, desktop_port) = oidc
         .exchange_callback(&query.code, &query.state)
         .await
         .map_err(|err| match err {
@@ -637,11 +644,22 @@ async fn oidc_callback(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    if let Some(port) = desktop_port {
+        let mut target = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/callback"))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        target
+            .query_pairs_mut()
+            .append_pair("token", &raw_token)
+            .append_pair("handle", &user.handle);
+        return Ok(axum::response::Redirect::temporary(target.as_str()).into_response());
+    }
+
     Ok(Json(AuthTokenResponse {
         user,
         access_token: raw_token,
         expires_at,
-    }))
+    })
+    .into_response())
 }
 
 async fn create_app_token(
@@ -2044,6 +2062,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.user.id, first.user.id);
+
+        // 6. Desktop loopback redirect (1-click native sign-in)
+        let start3: OidcStartResponse = http
+            .get(format!(
+                "http://{addr}/v1/auth/oidc/start?desktop_port=43210"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let parsed3 = reqwest::Url::parse(&start3.authorize_url).unwrap();
+        let challenge3 = parsed3
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .map(|(_, v)| v.to_string())
+            .unwrap();
+        *expected_challenge.write().await = challenge3;
+
+        let no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let redirect_resp = no_redirect
+            .get(format!("http://{addr}/v1/auth/oidc/callback"))
+            .query(&[("code", "auth-code-3"), ("state", start3.state.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirect_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        let loc = redirect_resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(loc.starts_with("http://127.0.0.1:43210/callback?token=nyar_sess_"));
+        assert!(loc.contains("&handle=constxife"));
     }
 
     #[tokio::test]

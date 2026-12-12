@@ -6,6 +6,7 @@
 //! window coordinate math).
 
 mod message;
+mod session;
 mod widgets;
 
 use std::collections::HashMap;
@@ -53,16 +54,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .min_height(WINDOW_MIN.height),
     );
 
-    let server_url =
-        std::env::var("NYAR_SERVER").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
-    let username = std::env::var("NYAR_USER")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "alice".into());
-    let token = std::env::var("NYAR_TOKEN")
+    let env_server = std::env::var("NYAR_SERVER").ok();
+    let env_token = std::env::var("NYAR_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let force_login = std::env::var("NYAR_LOGIN").as_deref() == Ok("1");
+
+    let saved = if !force_login && env_token.is_none() {
+        session::load_session()
+    } else {
+        None
+    };
+
+    let server_url = env_server
+        .or_else(|| saved.as_ref().map(|s| s.server_url.clone()))
+        .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+    let username = std::env::var("NYAR_USER")
+        .ok()
+        .or_else(|| saved.as_ref().map(|s| s.handle.clone()))
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "alice".into());
+    let token = env_token.or_else(|| {
+        saved
+            .filter(|s| s.server_url.trim_end_matches('/') == server_url.trim_end_matches('/'))
+            .map(|s| s.access_token)
+    });
     let screenshot_path = std::env::var("NYAR_SCREENSHOT").ok().map(PathBuf::from);
     let initial_thread_key = std::env::var("NYAR_THREAD_KEY").ok();
     let initial_profile = std::env::var("NYAR_PROFILE").ok();
@@ -194,8 +211,10 @@ impl cosmic::Application for App {
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
             Message::AuthRequired => {
+                session::clear_session();
                 self.show_login = true;
                 self.login_form.submitting = false;
+                self.login_form.oidc_pending_url = None;
                 return fetch_providers_task(self.client.clone());
             }
             Message::AuthProvidersLoaded(info) => {
@@ -284,24 +303,49 @@ impl cosmic::Application for App {
             Message::AuthStartOidc => {
                 let server_url = self.login_form.server_url.trim().to_string();
                 let client = NyarClient::new(&server_url);
+                self.login_form.submitting = true;
                 self.login_form.error = None;
+                self.login_form.oidc_pending_url = Some("waiting".into());
                 return Task::perform(
                     async move {
-                        client
-                            .oidc_start()
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                             .await
-                            .map(|info| info.authorize_url)
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| format!("failed to start loopback listener: {e}"))?;
+                        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                        let info = client
+                            .oidc_start_with_port(Some(port))
+                            .await
+                            .map_err(|e| format!("OIDC start failed: {e}"))?;
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(&info.authorize_url)
+                            .spawn();
+                        session::wait_for_oidc_loopback(listener).await
                     },
-                    |res| cosmic::Action::App(Message::AuthOidcUrlReady(res)),
+                    |res| cosmic::Action::App(Message::AuthOidcCompleted(res)),
                 );
             }
-            Message::AuthOidcUrlReady(Ok(url)) => {
-                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-                self.login_form.oidc_pending_url = Some(url);
+            Message::AuthOidcCompleted(Ok((token, handle))) => {
+                let server_url = self.login_form.server_url.trim().to_string();
+                let _ = session::save_session(&session::SavedSession {
+                    server_url: server_url.clone(),
+                    access_token: token.clone(),
+                    handle: handle.clone(),
+                });
+                self.client = NyarClient::new(&server_url).with_token(token);
+                self.state.username = handle;
+                self.show_login = false;
+                self.login_form.submitting = false;
+                self.login_form.oidc_pending_url = None;
+                self.login_form.error = None;
+                return Task::batch([
+                    bootstrap_task(self.client.clone()),
+                    gateway_task(self.client.clone()),
+                ]);
             }
-            Message::AuthOidcUrlReady(Err(err)) => {
-                self.login_form.error = Some(format!("OIDC start failed: {err}"));
+            Message::AuthOidcCompleted(Err(err)) => {
+                self.login_form.submitting = false;
+                self.login_form.oidc_pending_url = None;
+                self.login_form.error = Some(err);
             }
             Message::AuthApplyPastedToken => {
                 let tok = self.login_form.token_paste.trim().to_string();
@@ -310,8 +354,20 @@ impl cosmic::Application for App {
                     return Task::none();
                 }
                 let server_url = self.login_form.server_url.trim().to_string();
+                let handle = self.login_form.handle.trim().to_string();
+                let _ = session::save_session(&session::SavedSession {
+                    server_url: server_url.clone(),
+                    access_token: tok.clone(),
+                    handle: if handle.is_empty() {
+                        self.state.username.clone()
+                    } else {
+                        handle
+                    },
+                });
                 self.client = NyarClient::new(&server_url).with_token(tok);
                 self.show_login = false;
+                self.login_form.submitting = false;
+                self.login_form.oidc_pending_url = None;
                 self.login_form.error = None;
                 self.login_form.token_paste.clear();
                 return Task::batch([
@@ -319,10 +375,15 @@ impl cosmic::Application for App {
                     gateway_task(self.client.clone()),
                 ]);
             }
-            Message::AuthSucceeded(session) => {
+            Message::AuthSucceeded(session_resp) => {
                 let server_url = self.login_form.server_url.trim().to_string();
-                self.client = NyarClient::new(&server_url).with_token(session.access_token);
-                self.state.username = session.user.handle;
+                let _ = session::save_session(&session::SavedSession {
+                    server_url: server_url.clone(),
+                    access_token: session_resp.access_token.clone(),
+                    handle: session_resp.user.handle.clone(),
+                });
+                self.client = NyarClient::new(&server_url).with_token(session_resp.access_token);
+                self.state.username = session_resp.user.handle;
                 self.show_login = false;
                 self.login_form.submitting = false;
                 self.login_form.password.clear();
@@ -335,6 +396,24 @@ impl cosmic::Application for App {
             Message::AuthFailed(err) => {
                 self.login_form.submitting = false;
                 self.login_form.error = Some(err);
+            }
+            Message::SignOut => {
+                let old_client = self.client.clone();
+                let server_url = self.client.base_url().to_string();
+                session::clear_session();
+                self.self_profile_menu_open = false;
+                self.client = NyarClient::new(&server_url);
+                self.show_login = true;
+                self.login_form.submitting = false;
+                self.login_form.oidc_pending_url = None;
+                self.login_form.error = None;
+                let logout_task = Task::perform(
+                    async move {
+                        let _ = old_client.logout().await;
+                    },
+                    |()| cosmic::Action::App(Message::CloseSelfProfileMenu),
+                );
+                return Task::batch([logout_task, fetch_providers_task(self.client.clone())]);
             }
             Message::Bootstrapped { channels, cards } => {
                 self.last_error = None;
