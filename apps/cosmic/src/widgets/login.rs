@@ -6,7 +6,7 @@ use nyar_ui_core::Tone;
 
 use crate::message::{AuthMode, Message};
 use crate::widgets::{
-    BtnKind, TOKENS, alpha, brand_mark, elevated_box, flat_hover_button_class, h_hairline,
+    BtnKind, SVG_KEY, TOKENS, alpha, brand_mark, elevated_box, flat_hover_button_class, h_hairline,
     muted_caption, nyar_button, tone_caption, tone_colors,
 };
 
@@ -181,6 +181,7 @@ pub fn view_login_screen<'a>(form: &'a LoginFormState) -> Element<'a, Message> {
     };
     fields.push(full_width_button(
         submit_label,
+        None,
         BtnKind::Primary,
         Message::AuthSubmit,
     ));
@@ -194,6 +195,7 @@ pub fn view_login_screen<'a>(form: &'a LoginFormState) -> Element<'a, Message> {
         fields.push(h_hairline());
         fields.push(full_width_button(
             &label,
+            Some(SVG_KEY),
             BtnKind::Subtle,
             Message::AuthStartOidc,
         ));
@@ -259,7 +261,11 @@ fn capitalize_provider(id: &str) -> String {
 }
 
 fn segmented_tab<'a>(label: &str, active: bool, on_press: Message) -> Element<'a, Message> {
-    let content = widget::container(widget::text::body(label.to_string()).size(13))
+    let mut text = widget::text::body(label.to_string()).size(13);
+    if active {
+        text = text.font(cosmic::font::semibold());
+    }
+    let content = widget::container(text)
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .padding([6, 10])
@@ -292,8 +298,38 @@ fn segmented_tab<'a>(label: &str, active: bool, on_press: Message) -> Element<'a
         .into()
 }
 
-fn full_width_button<'a>(label: &str, kind: BtnKind, on_press: Message) -> Element<'a, Message> {
-    let content = widget::container(widget::text::body(label.to_string()).size(14))
+fn full_width_button<'a>(
+    label: &str,
+    icon_svg: Option<&'static [u8]>,
+    kind: BtnKind,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let mut text = widget::text::body(label.to_string()).size(14);
+    if matches!(kind, BtnKind::Primary) {
+        text = text.font(cosmic::font::semibold());
+    }
+    let inner: Element<'a, Message> = if let Some(svg_bytes) = icon_svg {
+        let icon = widget::svg(widget::svg::Handle::from_memory(svg_bytes))
+            .width(Length::Fixed(15.0))
+            .height(Length::Fixed(15.0))
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+                let ct = theme.cosmic();
+                let color = match kind {
+                    BtnKind::Primary => Color::from(ct.on_accent_color()),
+                    BtnKind::Danger => tone_colors(theme, Tone::Danger).0,
+                    BtnKind::Subtle => alpha(Color::from(ct.on_bg_color()), 0.85),
+                };
+                cosmic::iced::widget::svg::Style { color: Some(color) }
+            })));
+        widget::row::with_children(vec![icon.into(), text.into()])
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        text.into()
+    };
+
+    let content = widget::container(inner)
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .padding([10, 14])
