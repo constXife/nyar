@@ -9,9 +9,9 @@ use crate::message::{
 };
 use crate::widgets::popup::{PopupPlacement, anchored_popup, popup_card};
 use crate::widgets::{
-    BtnKind, SVG_BELL, SVG_CHAT, SVG_CLOSE, SVG_GEAR, SVG_PLUS, SVG_PULSE, TOKENS, alpha,
-    brand_mark, colored_caption, elevated_box, flat_hover_button_class, h_hairline, muted_caption,
-    nyar_button, to_color, tone_caption, tone_colors, tone_pill,
+    BtnKind, SVG_BELL, SVG_CHAT, SVG_CLOSE, SVG_GEAR, SVG_PLUS, SVG_PULSE, SVG_VOICE, TOKENS,
+    alpha, brand_mark, colored_caption, elevated_box, flat_hover_button_class, h_hairline,
+    muted_caption, nyar_button, to_color, tone_caption, tone_colors, tone_pill,
 };
 
 pub const RAIL_WIDTH: f32 = 68.0;
@@ -106,7 +106,9 @@ pub fn view_workspace_rail<'a>(
             pill_bar.into(),
             widget::space::horizontal().width(Length::Fixed(7.0)).into(),
             ws_btn.into(),
-            widget::space::horizontal().width(Length::Fixed(10.0)).into(),
+            widget::space::horizontal()
+                .width(Length::Fixed(10.0))
+                .into(),
         ])
         .align_y(Alignment::Center);
 
@@ -140,9 +142,7 @@ pub fn view_workspace_rail<'a>(
     .spacing(10)
     .align_x(Alignment::Center);
 
-    let active_ws = workspaces
-        .get(active_idx)
-        .unwrap_or(&workspaces[0]);
+    let active_ws = workspaces.get(active_idx).unwrap_or(&workspaces[0]);
 
     let avatar_initial = active_ws
         .display_name
@@ -207,14 +207,20 @@ pub fn view_workspace_rail<'a>(
         .width(Length::Fixed(RAIL_WIDTH))
         .height(Length::Fill)
         .padding([16, 0])
-        .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
-            ..Default::default()
-        })
+        .style(
+            |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
+                ..Default::default()
+            },
+        )
         .into()
 }
 
-fn rail_svg_button<'a>(svg_bytes: &'static [u8], active: bool, on_press: Message) -> Element<'a, Message> {
+fn rail_svg_button<'a>(
+    svg_bytes: &'static [u8],
+    active: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
     let icon = widget::svg(widget::svg::Handle::from_memory(svg_bytes))
         .width(Length::Fixed(22.0))
         .height(Length::Fixed(22.0))
@@ -306,13 +312,11 @@ fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message>
         .align_y(Alignment::Center);
 
         status_col = status_col.push(
-            widget::button::custom(
-                widget::container(row).width(Length::Fill).padding([8, 10]),
-            )
-            .width(Length::Fill)
-            .padding(0)
-            .class(flat_hover_button_class(TOKENS.radius_sm))
-            .on_press(Message::SetPresence(st)),
+            widget::button::custom(widget::container(row).width(Length::Fill).padding([8, 10]))
+                .width(Length::Fill)
+                .padding(0)
+                .class(flat_hover_button_class(TOKENS.radius_sm))
+                .on_press(Message::SetPresence(st)),
         );
     }
 
@@ -364,14 +368,10 @@ pub fn view_sidebar<'a>(
     };
 
     let workspace_header = widget::column::with_children(vec![
-        widget::row::with_children(vec![
-            widget::text::title4(workspace.name).into(),
-            widget::space::horizontal().into(),
-            tone_pill("v0.1", Tone::Muted),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into(),
+        widget::row::with_children(vec![widget::text::title4(workspace.name).into()])
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
         widget::row::with_children(vec![
             colored_caption("●", dot_color),
             muted_caption(&conn_label),
@@ -401,6 +401,7 @@ pub fn view_sidebar<'a>(
     let mut payments_team_col = widget::column::with_capacity(state.channels.len() + 2)
         .spacing(4)
         .push(widget::container(muted_caption("▾  PAYMENTS")).padding([4, 4, 4, 4]));
+    let mut has_payments_channels = false;
 
     let all_cards = state.all_cards();
     let active_thread_key = match center_view {
@@ -429,6 +430,7 @@ pub fn view_sidebar<'a>(
 
         let is_payments = ch.name == "payments-dev" || ch.name == "rfc-architecture";
         if is_payments {
+            has_payments_channels = true;
             payments_team_col = payments_team_col.push(row);
         } else {
             general_col = general_col.push(row);
@@ -458,8 +460,25 @@ pub fn view_sidebar<'a>(
             } else {
                 short_label
             };
-            let trailing = if entry.card.status == CardStatus::Failed {
-                Some(colored_caption("🔊 3", to_color(TOKENS.success)))
+            let trailing: Option<Element<'_, Message>> = if entry.card.status == CardStatus::Failed
+            {
+                let voice_svg = widget::svg(widget::svg::Handle::from_memory(SVG_VOICE))
+                    .width(Length::Fixed(13.0))
+                    .height(Length::Fixed(13.0))
+                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|_| {
+                        cosmic::iced::widget::svg::Style {
+                            color: Some(to_color(TOKENS.success)),
+                        }
+                    })));
+                Some(
+                    widget::row::with_children(vec![
+                        voice_svg.into(),
+                        colored_caption("3", to_color(TOKENS.success)),
+                    ])
+                    .spacing(3)
+                    .align_y(Alignment::Center)
+                    .into(),
+                )
             } else {
                 None
             };
@@ -494,27 +513,33 @@ pub fn view_sidebar<'a>(
     ])
     .spacing(4);
 
-    let col = widget::column::with_children(vec![
+    let mut sidebar_items: Vec<Element<'_, Message>> = vec![
         workspace_header.into(),
         quick_jump.into(),
         widget::container(h_hairline()).padding([4, 0]).into(),
         general_col.into(),
-        payments_team_col.into(),
-        widget::container(h_hairline()).padding([4, 0]).into(),
-        dms_col.into(),
-        widget::space::vertical().into(),
-    ])
-    .spacing(14)
-    .height(Length::Fill);
+    ];
+    if has_payments_channels {
+        sidebar_items.push(payments_team_col.into());
+    }
+    sidebar_items.push(widget::container(h_hairline()).padding([4, 0]).into());
+    sidebar_items.push(dms_col.into());
+    sidebar_items.push(widget::space::vertical().into());
+
+    let col = widget::column::with_children(sidebar_items)
+        .spacing(14)
+        .height(Length::Fill);
 
     widget::container(col)
         .width(Length::Fixed(width))
         .height(Length::Fill)
         .padding([18, 14])
-        .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
-            ..Default::default()
-        })
+        .style(
+            |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
+                ..Default::default()
+            },
+        )
         .into()
 }
 
@@ -530,10 +555,12 @@ pub fn view_right_panel<'a>(right_view: &'a RightView) -> Option<Element<'a, Mes
             .width(Length::Fixed(300.0))
             .height(Length::Fill)
             .padding([16, 14])
-            .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
-                ..Default::default()
-            })
+            .style(
+                |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
+                    ..Default::default()
+                },
+            )
             .into(),
     )
 }

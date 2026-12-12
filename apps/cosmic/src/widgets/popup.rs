@@ -157,7 +157,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for AnchoredPopup<'_> {
         viewport: &Rectangle,
     ) {
         if let Some(on_right) = &self.on_right_click
-            && matches!(event, Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)))
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+            )
             && let Some(pos) = cursor.position_over(layout.bounds())
         {
             let state = tree.state.downcast_mut::<PopupState>();
@@ -380,7 +383,10 @@ impl overlay::Overlay<Message, cosmic::Theme, cosmic::Renderer> for PopupOverlay
             return;
         }
 
-        if self.modal && matches!(event, Event::Mouse(_) | Event::Touch(_)) && !cursor.is_over(layout.bounds()) {
+        if self.modal
+            && matches!(event, Event::Mouse(_) | Event::Touch(_))
+            && !cursor.is_over(layout.bounds())
+        {
             shell.capture_event();
             return;
         }

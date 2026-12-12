@@ -25,6 +25,7 @@ pub const SVG_CHAT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1
 pub const SVG_BELL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.8a3.8 3.8 0 1 1 7.6 0c0 3 1.2 4 1.7 4.4H2.5c.5-.4 1.7-1.4 1.7-4.4z"/><path d="M6.4 13a1.7 1.7 0 0 0 3.2 0"/></svg>"#;
 pub const SVG_PULSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8h2.6l1.7-4.2 3.2 8.4L11.2 8h3"/></svg>"#;
 pub const SVG_GEAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/></svg>"#;
+pub const SVG_VOICE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.2h2.4l3.1-2.7v9L4.9 9.8H2.5z"/><path d="M10.8 5.6a3.4 3.4 0 0 1 0 4.8"/><path d="M12.7 3.8a6 6 0 0 1 0 8.4"/></svg>"#;
 
 #[derive(Debug, Clone, Copy)]
 pub enum BtnKind {
@@ -265,10 +266,12 @@ pub fn quick_emoji_btn<'a>(label: &str, on_press: Message) -> Element<'a, Messag
 
 pub fn muted_caption<'a>(text: &str) -> Element<'a, Message> {
     widget::container(widget::text::caption(text.to_string()).size(13))
-        .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-            text_color: Some(alpha(Color::from(theme.cosmic().on_bg_color()), 0.60)),
-            ..Default::default()
-        })
+        .style(
+            |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                text_color: Some(alpha(Color::from(theme.cosmic().on_bg_color()), 0.60)),
+                ..Default::default()
+            },
+        )
         .into()
 }
 
@@ -328,10 +331,12 @@ pub fn h_hairline<'a>() -> Element<'a, Message> {
     widget::container(widget::space::horizontal())
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
-        .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(Color::from(theme.cosmic().bg_divider()))),
-            ..Default::default()
-        })
+        .style(
+            |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(Color::from(theme.cosmic().bg_divider()))),
+                ..Default::default()
+            },
+        )
         .into()
 }
 
@@ -339,9 +344,11 @@ pub fn v_hairline<'a>() -> Element<'a, Message> {
     widget::container(widget::space::vertical())
         .width(Length::Fixed(1.0))
         .height(Length::Fill)
-        .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(Color::from(theme.cosmic().bg_divider()))),
-            ..Default::default()
-        })
+        .style(
+            |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(Color::from(theme.cosmic().bg_divider()))),
+                ..Default::default()
+            },
+        )
         .into()
 }

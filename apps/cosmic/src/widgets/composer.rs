@@ -7,9 +7,9 @@ use nyar_ui_core::Tone;
 use crate::message::{ComposerPopover, MOCK_MEMBERS, Message};
 use crate::widgets::popup::{PopupPlacement, anchored_popup, popup_card};
 use crate::widgets::{
-    BtnKind, SVG_MIC, SVG_PLUS, SVG_SEND, SVG_SMILE, TOKENS, alpha, composer_svg_btn,
-    elevated_box, flat_hover_button_class, muted_caption, nyar_icon_button, quick_emoji_btn,
-    tone_caption, tone_pill,
+    BtnKind, SVG_MIC, SVG_PLUS, SVG_SEND, SVG_SMILE, TOKENS, alpha, composer_svg_btn, elevated_box,
+    flat_hover_button_class, muted_caption, nyar_icon_button, quick_emoji_btn, tone_caption,
+    tone_pill,
 };
 
 /// Extracts the active `@query` token at the end of `draft_text` (e.g. `"hi @al"` -> `Some("al")`).
@@ -128,15 +128,16 @@ pub fn view_composer<'a>(
         nyar_icon_button(SVG_SEND, BtnKind::Primary, Message::SendMessage)
     };
 
-    let action_bar = widget::row::with_children(vec![
-        plus_btn,
-        smile_btn,
-        widget::space::horizontal().into(),
-        muted_caption("Shift+Enter — new line"),
-        primary_action,
-    ])
-    .spacing(6)
-    .align_y(Alignment::Center);
+    let mut action_items: Vec<Element<'_, Message>> =
+        vec![plus_btn, smile_btn, widget::space::horizontal().into()];
+    if !draft_text.trim().is_empty() {
+        action_items.push(muted_caption("Shift+Enter — new line"));
+    }
+    action_items.push(primary_action);
+
+    let action_bar = widget::row::with_children(action_items)
+        .spacing(6)
+        .align_y(Alignment::Center);
 
     box_col = box_col.push(action_bar);
 
@@ -181,13 +182,12 @@ fn view_attach_popup<'a>() -> Element<'a, Message> {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        let btn = widget::button::custom(
-            widget::container(row).width(Length::Fill).padding([8, 10]),
-        )
-        .width(Length::Fill)
-        .padding(0)
-        .class(flat_hover_button_class(TOKENS.radius_md))
-        .on_press(Message::AttachDemoFile(sample.into()));
+        let btn =
+            widget::button::custom(widget::container(row).width(Length::Fill).padding([8, 10]))
+                .width(Length::Fill)
+                .padding(0)
+                .class(flat_hover_button_class(TOKENS.radius_md))
+                .on_press(Message::AttachDemoFile(sample.into()));
         pop = pop.push(btn);
     }
     popup_card(pop, Length::Fixed(256.0))
@@ -231,13 +231,12 @@ fn view_slash_popup<'a>(draft_text: &str) -> Element<'a, Message> {
             ])
             .spacing(10)
             .align_y(Alignment::Center);
-            let btn = widget::button::custom(
-                widget::container(row).width(Length::Fill).padding([7, 10]),
-            )
-            .width(Length::Fill)
-            .padding(0)
-            .class(flat_hover_button_class(TOKENS.radius_md))
-            .on_press(Message::InsertDraftSnippet(cmd.into()));
+            let btn =
+                widget::button::custom(widget::container(row).width(Length::Fill).padding([7, 10]))
+                    .width(Length::Fill)
+                    .padding(0)
+                    .class(flat_hover_button_class(TOKENS.radius_md))
+                    .on_press(Message::InsertDraftSnippet(cmd.into()));
             pop = pop.push(btn);
         }
     }
@@ -248,9 +247,19 @@ fn view_mention_popup<'a>(query: &str) -> Element<'a, Message> {
     let q = query.to_lowercase();
 
     let role_groups = [
-        ("@oncall", "On-call rotation · Alice K.", "URGENT", Tone::Danger),
+        (
+            "@oncall",
+            "On-call rotation · Alice K.",
+            "URGENT",
+            Tone::Danger,
+        ),
         ("@sre", "SRE / Observability · Bob M.", "ROLE", Tone::Brand),
-        ("@payments", "Payments team · 2 members", "TEAM", Tone::Brand),
+        (
+            "@payments",
+            "Payments team · 2 members",
+            "TEAM",
+            Tone::Brand,
+        ),
     ];
 
     let mut pop = widget::column::with_capacity(10)
@@ -260,10 +269,7 @@ fn view_mention_popup<'a>(query: &str) -> Element<'a, Message> {
     let mut count = 0usize;
 
     for (handle, desc, badge, badge_tone) in role_groups {
-        if q.is_empty()
-            || handle.to_lowercase().contains(&q)
-            || desc.to_lowercase().contains(&q)
-        {
+        if q.is_empty() || handle.to_lowercase().contains(&q) || desc.to_lowercase().contains(&q) {
             count += 1;
             let row = widget::row::with_children(vec![
                 tone_caption(handle, badge_tone),
@@ -273,13 +279,12 @@ fn view_mention_popup<'a>(query: &str) -> Element<'a, Message> {
             ])
             .spacing(8)
             .align_y(Alignment::Center);
-            let btn = widget::button::custom(
-                widget::container(row).width(Length::Fill).padding([7, 10]),
-            )
-            .width(Length::Fill)
-            .padding(0)
-            .class(flat_hover_button_class(TOKENS.radius_md))
-            .on_press(Message::InsertDraftSnippet(handle.into()));
+            let btn =
+                widget::button::custom(widget::container(row).width(Length::Fill).padding([7, 10]))
+                    .width(Length::Fill)
+                    .padding(0)
+                    .class(flat_hover_button_class(TOKENS.radius_md))
+                    .on_press(Message::InsertDraftSnippet(handle.into()));
             pop = pop.push(btn);
         }
     }
@@ -290,10 +295,7 @@ fn view_mention_popup<'a>(query: &str) -> Element<'a, Message> {
             || member.username.to_lowercase().contains(&q)
             || member.full_name.to_lowercase().contains(&q)
             || member.title.to_lowercase().contains(&q)
-            || member
-                .roles
-                .iter()
-                .any(|r| r.to_lowercase().contains(&q));
+            || member.roles.iter().any(|r| r.to_lowercase().contains(&q));
         if !matches {
             continue;
         }
@@ -313,13 +315,12 @@ fn view_mention_popup<'a>(query: &str) -> Element<'a, Message> {
             };
             row = row.push(tone_pill(first_role, role_tone));
         }
-        let btn = widget::button::custom(
-            widget::container(row).width(Length::Fill).padding([7, 10]),
-        )
-        .width(Length::Fill)
-        .padding(0)
-        .class(flat_hover_button_class(TOKENS.radius_md))
-        .on_press(Message::InsertDraftSnippet(handle));
+        let btn =
+            widget::button::custom(widget::container(row).width(Length::Fill).padding([7, 10]))
+                .width(Length::Fill)
+                .padding(0)
+                .class(flat_hover_button_class(TOKENS.radius_md))
+                .on_press(Message::InsertDraftSnippet(handle));
         pop = pop.push(btn);
     }
 

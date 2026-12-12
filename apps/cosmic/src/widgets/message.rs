@@ -16,7 +16,7 @@ pub fn view_message_row<'a>(
     show_demo_thread: bool,
     is_hovered: bool,
     menu_anchor: Option<MenuAnchor>,
-    reactions: &'a [(String, u32)],
+    reactions: &'a [(String, u32, bool)],
 ) -> Element<'a, Message> {
     let is_menu_open = menu_anchor.is_some();
     let author_name = msg.author.display_name().to_string();
@@ -32,7 +32,7 @@ pub fn view_message_row<'a>(
         .to_uppercase()
         .to_string();
 
-    let avatar = widget::container(widget::text::body(initial).size(15))
+    let avatar_box = widget::container(widget::text::body(initial).size(15))
         .width(Length::Fixed(36.0))
         .height(Length::Fixed(36.0))
         .align_x(Alignment::Center)
@@ -50,6 +50,10 @@ pub fn view_message_row<'a>(
                 ..Default::default()
             }
         });
+    let avatar = widget::button::custom(avatar_box)
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_md))
+        .on_press(Message::OpenProfile(author_name.clone()));
 
     let msg_id = msg.id;
 
@@ -118,11 +122,11 @@ pub fn view_message_row<'a>(
     // Constant height prevents any vertical jump when hover toolbar appears.
     let header_slot = widget::container(header_row)
         .width(Length::Fill)
-        .height(Length::Fixed(36.0))
+        .height(Length::Fixed(24.0))
         .align_y(Alignment::Center);
 
     let mut content = widget::column::with_capacity(5)
-        .spacing(6)
+        .spacing(3)
         .width(Length::Fill)
         .push(header_slot)
         .push(widget::text::body(body_text.clone()).size(16));
@@ -130,9 +134,12 @@ pub fn view_message_row<'a>(
     if !reactions.is_empty() || show_demo_thread {
         let mut meta_items: Vec<Element<'a, Message>> = reactions
             .iter()
-            .enumerate()
-            .map(|(i, (emoji, count))| {
-                let tone = if i == 1 { Tone::Brand } else { Tone::Muted };
+            .map(|(emoji, count, reacted_by_me)| {
+                let tone = if *reacted_by_me {
+                    Tone::Brand
+                } else {
+                    Tone::Muted
+                };
                 widget::button::custom(tone_pill(&format!("{emoji} {count}"), tone))
                     .padding(0)
                     .class(flat_hover_button_class(TOKENS.radius_sm))
@@ -237,8 +244,18 @@ fn view_message_context_menu(msg: &ChatMessage) -> Element<'_, Message> {
             false,
             Message::CardActionClicked("Remind (1h)".into()),
         ),
-        context_menu_item("📌", "Pin", false, Message::CardActionClicked("Pinned".into())),
-        context_menu_item("📋", "Copy", false, Message::CardActionClicked("Copied".into())),
+        context_menu_item(
+            "📌",
+            "Pin",
+            false,
+            Message::CardActionClicked("Pinned".into()),
+        ),
+        context_menu_item(
+            "📋",
+            "Copy",
+            false,
+            Message::CardActionClicked("Copied".into()),
+        ),
         h_hairline(),
         context_menu_item(
             "✕",
@@ -290,9 +307,7 @@ fn context_menu_item<'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let content = widget::container(row)
-        .width(Length::Fill)
-        .padding([9, 10]);
+    let content = widget::container(row).width(Length::Fill).padding([9, 10]);
 
     widget::button::custom(content)
         .width(Length::Fill)

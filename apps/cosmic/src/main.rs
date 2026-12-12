@@ -37,7 +37,7 @@ use crate::widgets::resize::{
     SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebar_resize_handle,
 };
 use crate::widgets::{
-    BtnKind, SVG_SEND, SVG_USERS, TOKENS, alpha, colored_caption, elevated_box,
+    BtnKind, SVG_SEND, SVG_USERS, SVG_VOICE, TOKENS, alpha, colored_caption, elevated_box,
     flat_hover_button_class, h_hairline, muted_caption, nyar_button, nyar_icon_button, to_color,
     tone_caption, tone_pill, v_hairline,
 };
@@ -98,7 +98,7 @@ struct App {
     attachments: Vec<String>,
     hovered_message_id: Option<EntityId>,
     context_menu: Option<(EntityId, MenuAnchor)>,
-    reactions_by_message: HashMap<EntityId, Vec<(String, u32)>>,
+    reactions_by_message: HashMap<EntityId, Vec<(String, u32, bool)>>,
     open_demo_context_menu: bool,
     thread_draft: String,
     toast: Option<String>,
@@ -159,10 +159,9 @@ impl cosmic::Application for App {
                 Ok::<_, String>((channels, cards))
             },
             |res| match res {
-                Ok((channels, cards)) => cosmic::Action::App(Message::Bootstrapped {
-                    channels,
-                    cards,
-                }),
+                Ok((channels, cards)) => {
+                    cosmic::Action::App(Message::Bootstrapped { channels, cards })
+                }
                 Err(err) => cosmic::Action::App(Message::Error(err)),
             },
         );
@@ -264,7 +263,7 @@ impl cosmic::Application for App {
                 if let Some(first) = messages.first() {
                     self.reactions_by_message
                         .entry(first.id)
-                        .or_insert_with(|| vec![("👀".into(), 2), ("🚀".into(), 1)]);
+                        .or_insert_with(|| vec![("👀".into(), 2, false), ("🚀".into(), 1, true)]);
                     if self.open_demo_context_menu {
                         self.context_menu = Some((first.id, MenuAnchor::Button));
                         self.hovered_message_id = Some(first.id);
@@ -370,11 +369,7 @@ impl cosmic::Application for App {
             Message::SetPresence(status) => {
                 if let Some(ws) = self.workspaces.get_mut(self.active_workspace_idx) {
                     ws.presence = status;
-                    self.toast = Some(format!(
-                        "Presence in {} set to {}",
-                        ws.name,
-                        status.label()
-                    ));
+                    self.toast = Some(format!("Presence in {} set to {}", ws.name, status.label()));
                 }
                 self.self_profile_menu_open = false;
             }
@@ -414,10 +409,20 @@ impl cosmic::Application for App {
             }
             Message::AddReaction { message_id, emoji } => {
                 let list = self.reactions_by_message.entry(message_id).or_default();
-                if let Some((_, count)) = list.iter_mut().find(|(e, _)| *e == emoji) {
-                    *count += 1;
+                if let Some(pos) = list.iter().position(|(e, _, _)| *e == emoji) {
+                    let (_, count, reacted_by_me) = &mut list[pos];
+                    if *reacted_by_me {
+                        *count = count.saturating_sub(1);
+                        *reacted_by_me = false;
+                        if *count == 0 {
+                            list.remove(pos);
+                        }
+                    } else {
+                        *count += 1;
+                        *reacted_by_me = true;
+                    }
                 } else {
-                    list.push((emoji, 1));
+                    list.push((emoji, 1, true));
                 }
                 self.context_menu = None;
             }
@@ -560,7 +565,12 @@ impl cosmic::Application for App {
             self.active_rail_tab,
             self.self_profile_menu_open,
         );
-        let sidebar = view_sidebar(&self.state, active_ws, &self.center_view, self.sidebar_width);
+        let sidebar = view_sidebar(
+            &self.state,
+            active_ws,
+            &self.center_view,
+            self.sidebar_width,
+        );
         let resize_handle = sidebar_resize_handle(self.sidebar_width, Message::ResizeSidebar);
         let center = self.view_center();
 
@@ -633,12 +643,14 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .padding([18, 0])
-            .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(Color::from(
-                    theme.cosmic().primary_container_color(),
-                ))),
-                ..Default::default()
-            })
+            .style(
+                |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from(
+                        theme.cosmic().primary_container_color(),
+                    ))),
+                    ..Default::default()
+                },
+            )
             .into()
     }
 
@@ -649,19 +661,53 @@ impl App {
             .map(|c| c.name.as_str())
             .unwrap_or("general");
 
-        let voice_btn = nyar_button(
-            if self.in_voice {
-                "🔊 In Voice (1)"
-            } else {
-                "🔊 Voice"
-            },
-            if self.in_voice {
-                BtnKind::Primary
-            } else {
-                BtnKind::Subtle
-            },
-            Message::ToggleVoice,
-        );
+        let in_voice = self.in_voice;
+        let voice_icon = widget::svg(widget::svg::Handle::from_memory(SVG_VOICE))
+            .width(Length::Fixed(16.0))
+            .height(Length::Fixed(16.0))
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+                let ct = theme.cosmic();
+                let color = if in_voice {
+                    Color::from(ct.accent_color())
+                } else {
+                    alpha(Color::from(ct.on_bg_color()), 0.80)
+                };
+                cosmic::iced::widget::svg::Style { color: Some(color) }
+            })));
+        let voice_label = if in_voice { "In Voice (1)" } else { "Voice" };
+        let voice_btn: Element<'_, Message> = widget::button::custom(
+            widget::container(
+                widget::row::with_children(vec![
+                    voice_icon.into(),
+                    widget::text::body(voice_label).size(14).into(),
+                ])
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .style(move |theme: &cosmic::Theme| {
+                let ct = theme.cosmic();
+                if in_voice {
+                    let accent = Color::from(ct.accent_color());
+                    cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(alpha(accent, 0.16))),
+                        text_color: Some(accent),
+                        border: cosmic::iced::Border {
+                            color: alpha(accent, 0.42),
+                            width: 1.0,
+                            radius: TOKENS.radius_sm.into(),
+                        },
+                        ..Default::default()
+                    }
+                } else {
+                    elevated_box(theme, TOKENS.radius_sm)
+                }
+            }),
+        )
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_sm))
+        .on_press(Message::ToggleVoice)
+        .into();
 
         let members_active = self.right_view == RightView::Members;
         let members_icon = widget::svg(widget::svg::Handle::from_memory(SVG_USERS))
@@ -712,7 +758,7 @@ impl App {
         let header = widget::container(
             widget::row::with_children(vec![
                 widget::column::with_children(vec![
-                    widget::text::title3(format!("# {ch_name}")).into(),
+                    widget::text::title3(format!("#{ch_name}")).into(),
                     muted_caption("Team updates, deploys & live incidents"),
                 ])
                 .spacing(2)
@@ -824,9 +870,9 @@ impl App {
             widget::space::horizontal().into(),
             nyar_button(
                 if self.in_voice {
-                    "🔊 In Voice"
+                    "In Voice"
                 } else {
-                    "🔊 Join Voice (3)"
+                    "Join Voice (3)"
                 },
                 if self.in_voice {
                     BtnKind::Primary
