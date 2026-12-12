@@ -1,16 +1,25 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use nyar_protocol::{ClientFrame, ServerFrame};
+use nyar_core::EntityId;
+use nyar_db::EventLogStore;
+use nyar_protocol::{ClientFrame, GatewayEvent, ServerFrame};
 use uuid::Uuid;
 
 use crate::bus::EventBus;
 
-pub async fn handle_socket(socket: WebSocket, bus: EventBus) {
+const MAX_REPLAY_BATCH: usize = 500;
+
+pub async fn handle_socket(
+    socket: WebSocket,
+    bus: Arc<dyn EventBus>,
+    events: Arc<dyn EventLogStore>,
+) {
     let (mut sender, mut receiver) = socket.split();
     let session_id = Uuid::now_v7().to_string();
 
-    // Send Ready immediately so simple clients can start receiving right away,
-    // while still supporting explicit Hello / Resume frames.
     let ready = ServerFrame::Ready {
         session_id: session_id.clone(),
     };
@@ -19,7 +28,7 @@ pub async fn handle_socket(socket: WebSocket, bus: EventBus) {
     }
 
     let mut rx = bus.subscribe();
-    let mut last_sent_seq = 0u64;
+    let mut last_sent_seq: HashMap<EntityId, u64> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -33,18 +42,26 @@ pub async fn handle_socket(socket: WebSocket, bus: EventBus) {
                             ClientFrame::Hello { .. } => {
                                 let _ = send_frame(&mut sender, &ServerFrame::Ready { session_id: session_id.clone() }).await;
                             }
-                            ClientFrame::Resume { last_seq, .. } => {
-                                for event in bus.replay_after(last_seq).await {
-                                    last_sent_seq = last_sent_seq.max(event.seq);
-                                    let frame = ServerFrame::Event {
-                                        seq: event.seq,
-                                        payload: event.payload,
-                                    };
-                                    if send_frame(&mut sender, &frame).await.is_err() {
-                                        return;
+                            ClientFrame::Resume { workspace_id: Some(ws_id), last_seq, .. } => {
+                                if let Ok(replayed) = events.replay_workspace_events(ws_id, last_seq, MAX_REPLAY_BATCH).await {
+                                    for rec in replayed {
+                                        let Ok(payload) = serde_json::from_str::<GatewayEvent>(&rec.payload_json) else {
+                                            continue;
+                                        };
+                                        let entry = last_sent_seq.entry(ws_id).or_insert(0);
+                                        *entry = (*entry).max(rec.seq);
+                                        let frame = ServerFrame::Event {
+                                            workspace_id: ws_id,
+                                            seq: rec.seq,
+                                            payload,
+                                        };
+                                        if send_frame(&mut sender, &frame).await.is_err() {
+                                            return;
+                                        }
                                     }
                                 }
                             }
+                            ClientFrame::Resume { workspace_id: None, .. } => {}
                             ClientFrame::Ping => {
                                 if send_frame(&mut sender, &ServerFrame::Pong).await.is_err() {
                                     return;
@@ -59,17 +76,20 @@ pub async fn handle_socket(socket: WebSocket, bus: EventBus) {
             }
             event = rx.recv() => {
                 match event {
-                    Ok(ev) if ev.seq > last_sent_seq => {
-                        last_sent_seq = ev.seq;
-                        let frame = ServerFrame::Event {
-                            seq: ev.seq,
-                            payload: ev.payload,
-                        };
-                        if send_frame(&mut sender, &frame).await.is_err() {
-                            return;
+                    Ok(ev) => {
+                        let entry = last_sent_seq.entry(ev.workspace_id).or_insert(0);
+                        if ev.seq > *entry {
+                            *entry = ev.seq;
+                            let frame = ServerFrame::Event {
+                                workspace_id: ev.workspace_id,
+                                seq: ev.seq,
+                                payload: ev.payload,
+                            };
+                            if send_frame(&mut sender, &frame).await.is_err() {
+                                return;
+                            }
                         }
                     }
-                    Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

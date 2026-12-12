@@ -1,5 +1,6 @@
-use std::future::Future;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use chrono::Utc;
 use nyar_core::{AttentionLevel, CardStatus, EntityId, LiveCard};
 use nyar_db::{CardStore, DbError};
@@ -20,18 +21,17 @@ pub struct TriageDecision {
     pub reason: Option<String>,
 }
 
-/// Extension point for rule-based or LLM-powered alert/card triage.
+/// Object-safe extension point for rule-based or LLM-powered alert/card triage.
+#[async_trait]
 pub trait TriageHook: Send + Sync {
-    fn evaluate(
-        &self,
-        card: &LiveCard,
-    ) -> impl Future<Output = Result<TriageDecision, PipelineError>> + Send;
+    async fn evaluate(&self, card: &LiveCard) -> Result<TriageDecision, PipelineError>;
 }
 
 /// Default deterministic triage hook (used when no LLM provider is configured).
 #[derive(Debug, Default, Clone)]
 pub struct DefaultTriageHook;
 
+#[async_trait]
 impl TriageHook for DefaultTriageHook {
     async fn evaluate(&self, card: &LiveCard) -> Result<TriageDecision, PipelineError> {
         let attention = match card.status {
@@ -48,41 +48,42 @@ impl TriageHook for DefaultTriageHook {
 }
 
 /// Core event & LiveCard ingestion pipeline.
-#[derive(Debug, Clone)]
-pub struct Pipeline<S, T = DefaultTriageHook> {
-    store: S,
-    triage: T,
+#[derive(Clone)]
+pub struct Pipeline {
+    cards: Arc<dyn CardStore>,
+    triage: Arc<dyn TriageHook>,
 }
 
-impl<S: CardStore> Pipeline<S, DefaultTriageHook> {
-    pub fn new(store: S) -> Self {
+impl Pipeline {
+    pub fn new(cards: Arc<dyn CardStore>) -> Self {
         Self {
-            store,
-            triage: DefaultTriageHook,
+            cards,
+            triage: Arc::new(DefaultTriageHook),
         }
     }
-}
 
-impl<S: CardStore, T: TriageHook> Pipeline<S, T> {
-    pub fn with_triage(store: S, triage: T) -> Self {
-        Self { store, triage }
+    pub fn with_triage(cards: Arc<dyn CardStore>, triage: Arc<dyn TriageHook>) -> Self {
+        Self { cards, triage }
     }
 
-    pub fn store(&self) -> &S {
-        &self.store
+    pub fn cards(&self) -> &Arc<dyn CardStore> {
+        &self.cards
     }
 
     pub async fn upsert_card(
         &self,
+        workspace_id: EntityId,
         req: UpsertCardRequest,
     ) -> Result<(LiveCard, TriageDecision), PipelineError> {
         let now = Utc::now();
         let candidate = LiveCard {
             id: EntityId::now(),
+            workspace_id,
             entity_key: req.entity_key,
             channel_id: req.channel_id,
             title: req.title,
             status: req.status,
+            version: 1,
             phases: req.phases,
             metrics: req.metrics,
             actions: req.actions,
@@ -91,7 +92,7 @@ impl<S: CardStore, T: TriageHook> Pipeline<S, T> {
             updated_at: now,
         };
 
-        let saved = self.store.upsert_card(candidate).await?;
+        let saved = self.cards.upsert_card(candidate).await?;
         let decision = self.triage.evaluate(&saved).await?;
         Ok((saved, decision))
     }
@@ -99,6 +100,8 @@ impl<S: CardStore, T: TriageHook> Pipeline<S, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use nyar_core::{AttentionLevel, CardStatus, EntityId};
     use nyar_db::InMemoryStore;
     use nyar_protocol::UpsertCardRequest;
@@ -107,39 +110,49 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_card_is_idempotent_by_entity_key() {
-        let pipeline = Pipeline::new(InMemoryStore::default());
+        let store = Arc::new(InMemoryStore::default());
+        let workspace_id = store.default_workspace_id();
+        let pipeline = Pipeline::new(store);
         let channel_id = EntityId::now();
 
         let (first, d1) = pipeline
-            .upsert_card(UpsertCardRequest {
-                entity_key: "deploy:api:v1".into(),
-                channel_id,
-                title: "API v1".into(),
-                status: CardStatus::Running,
-                phases: vec![],
-                metrics: vec![],
-                actions: vec![],
-                pinned: true,
-            })
+            .upsert_card(
+                workspace_id,
+                UpsertCardRequest {
+                    entity_key: "deploy:api:v1".into(),
+                    channel_id,
+                    title: "API v1".into(),
+                    status: CardStatus::Running,
+                    phases: vec![],
+                    metrics: vec![],
+                    actions: vec![],
+                    pinned: false,
+                },
+            )
             .await
-            .unwrap();
-        assert_eq!(d1.attention, AttentionLevel::Silent);
+            .expect("first upsert");
 
         let (second, d2) = pipeline
-            .upsert_card(UpsertCardRequest {
-                entity_key: "deploy:api:v1".into(),
-                channel_id,
-                title: "API v1".into(),
-                status: CardStatus::Failed,
-                phases: vec![],
-                metrics: vec![],
-                actions: vec![],
-                pinned: true,
-            })
+            .upsert_card(
+                workspace_id,
+                UpsertCardRequest {
+                    entity_key: "deploy:api:v1".into(),
+                    channel_id,
+                    title: "API v1".into(),
+                    status: CardStatus::Failed,
+                    phases: vec![],
+                    metrics: vec![],
+                    actions: vec![],
+                    pinned: true,
+                },
+            )
             .await
-            .unwrap();
+            .expect("second upsert");
 
         assert_eq!(first.id, second.id);
+        assert_eq!(first.version, 1);
+        assert_eq!(second.version, 2);
+        assert_eq!(d1.attention, AttentionLevel::Silent);
         assert_eq!(d2.attention, AttentionLevel::WakeUp);
     }
 }

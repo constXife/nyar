@@ -1,369 +1,238 @@
-use std::collections::HashMap;
-use std::future::Future;
-use std::sync::Arc;
+pub mod memory;
+pub mod sqlite;
+pub mod traits;
 
-use chrono::Utc;
-use nyar_core::{Channel, ChannelKind, EntityId, LiveCard, Message};
-use thiserror::Error;
-use tokio::sync::RwLock;
+pub use memory::InMemoryStore;
+pub use sqlite::SqliteStore;
+pub use traits::{CardStore, ChatStore, DbError, EventLogStore, SearchStore, WorkspaceStore};
 
-#[derive(Debug, Error)]
-pub enum DbError {
-    #[error("not found: {0}")]
-    NotFound(String),
-    #[error("storage error: {0}")]
-    Internal(String),
-}
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use nyar_core::{
+        ActorRef, CardStatus, Channel, ChannelKind, EntityId, LiveCard, Message, MessageContent,
+        ReadCursor, Workspace,
+    };
 
-pub trait CardStore: Send + Sync {
-    fn upsert_card(&self, card: LiveCard)
-    -> impl Future<Output = Result<LiveCard, DbError>> + Send;
+    use super::*;
 
-    fn get_card_by_key(
-        &self,
-        entity_key: &str,
-    ) -> impl Future<Output = Result<Option<LiveCard>, DbError>> + Send;
-
-    fn list_cards(&self) -> impl Future<Output = Result<Vec<LiveCard>, DbError>> + Send;
-}
-
-pub trait ChatStore: Send + Sync {
-    fn create_channel(
-        &self,
-        channel: Channel,
-    ) -> impl Future<Output = Result<Channel, DbError>> + Send;
-
-    fn list_channels(&self) -> impl Future<Output = Result<Vec<Channel>, DbError>> + Send;
-
-    fn get_channel(
-        &self,
-        channel_id: EntityId,
-    ) -> impl Future<Output = Result<Option<Channel>, DbError>> + Send;
-
-    fn append_message(
-        &self,
-        message: Message,
-    ) -> impl Future<Output = Result<Message, DbError>> + Send;
-
-    fn list_messages(
-        &self,
-        channel_id: EntityId,
-        limit: usize,
-    ) -> impl Future<Output = Result<Vec<Message>, DbError>> + Send;
-}
-
-/// Lightweight in-memory store for Stage 1 prototyping and tests.
-/// Will be joined by SQLite and Postgres backends.
-#[derive(Debug, Clone)]
-pub struct InMemoryStore {
-    workspace_id: EntityId,
-    cards: Arc<RwLock<HashMap<String, LiveCard>>>,
-    channels: Arc<RwLock<Vec<Channel>>>,
-    messages: Arc<RwLock<HashMap<EntityId, Vec<Message>>>>,
-}
-
-impl Default for InMemoryStore {
-    fn default() -> Self {
-        let workspace_id = EntityId::now();
-        let general = Channel {
-            id: EntityId::now(),
-            workspace_id,
-            name: "general".into(),
-            kind: ChannelKind::Text,
-            encrypted: false,
-            created_at: Utc::now(),
-        };
-        Self {
-            workspace_id,
-            cards: Arc::new(RwLock::new(HashMap::new())),
-            channels: Arc::new(RwLock::new(vec![general])),
-            messages: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-}
-
-impl InMemoryStore {
-    pub fn default_workspace_id(&self) -> EntityId {
-        self.workspace_id
-    }
-
-    /// Pre-populated store for local UX preview (`NYAR_DEMO=1`).
-    pub fn with_demo_data() -> Self {
-        use nyar_core::{CardMetric, CardPhase, CardStatus, PhaseState};
-
-        let workspace_id = EntityId::now();
+    async fn run_store_contract_suite<S>(store: S)
+    where
+        S: WorkspaceStore + ChatStore + CardStore + EventLogStore + SearchStore,
+    {
         let now = Utc::now();
-
-        let ch_general = Channel {
-            id: EntityId::now(),
-            workspace_id,
-            name: "general".into(),
-            kind: ChannelKind::Text,
-            encrypted: false,
-            created_at: now,
-        };
-        let ch_alerts = Channel {
-            id: EntityId::now(),
-            workspace_id,
-            name: "ops-alerts".into(),
-            kind: ChannelKind::Text,
-            encrypted: false,
-            created_at: now,
-        };
-        let ch_payments = Channel {
-            id: EntityId::now(),
-            workspace_id,
-            name: "payments-dev".into(),
-            kind: ChannelKind::Text,
-            encrypted: false,
-            created_at: now,
-        };
-        let ch_rfc = Channel {
-            id: EntityId::now(),
-            workspace_id,
-            name: "rfc-architecture".into(),
-            kind: ChannelKind::Forum,
-            encrypted: false,
-            created_at: now,
-        };
-
-        let mut messages: HashMap<EntityId, Vec<Message>> = HashMap::new();
-        messages.insert(
-            ch_general.id,
-            vec![
-                Message {
-                    id: EntityId::now(),
-                    channel_id: ch_general.id,
-                    thread_id: None,
-                    author: "alice".into(),
-                    body: "Starting payments v1.42 canary rollout now.".into(),
-                    created_at: now,
-                },
-                Message {
-                    id: EntityId::now(),
-                    channel_id: ch_general.id,
-                    thread_id: None,
-                    author: "bob".into(),
-                    body: "Watching Grafana latency & error rate.".into(),
-                    created_at: now,
-                },
-            ],
-        );
-        messages.insert(
-            ch_alerts.id,
-            vec![Message {
+        let ws_a = store
+            .create_workspace(Workspace {
                 id: EntityId::now(),
-                channel_id: ch_alerts.id,
-                thread_id: None,
-                author: "ops-agent".into(),
-                body: "Suppressed 14 flapping CPU alerts (silent). Escalated INC-402 to #general."
-                    .into(),
+                slug: format!("ws-a-{}", EntityId::now()),
+                name: "Workspace A".into(),
                 created_at: now,
-            }],
-        );
-        messages.insert(
-            ch_payments.id,
-            vec![Message {
-                id: EntityId::now(),
-                channel_id: ch_payments.id,
-                thread_id: None,
-                author: "alice".into(),
-                body: "Checkout worker timeout PR #812 is ready for review.".into(),
-                created_at: now,
-            }],
-        );
-        messages.insert(
-            ch_rfc.id,
-            vec![Message {
-                id: EntityId::now(),
-                channel_id: ch_rfc.id,
-                thread_id: None,
-                author: "charlie".into(),
-                body: "RFC-004: Hybrid E2EE with OpenMLS for DMs & private channels.".into(),
-                created_at: now,
-            }],
-        );
-
-        let mut cards = HashMap::new();
-        cards.insert(
-            "icm:INC-402".to_string(),
-            LiveCard {
-                id: EntityId::now(),
-                entity_key: "icm:INC-402".into(),
-                channel_id: ch_general.id,
-                title: "Checkout 5xx spike (eu-west)".into(),
-                status: CardStatus::Failed,
-                phases: vec![
-                    CardPhase {
-                        key: "detected".into(),
-                        label: "Detected".into(),
-                        state: PhaseState::Done,
-                        detail: None,
-                    },
-                    CardPhase {
-                        key: "investigating".into(),
-                        label: "Investigating".into(),
-                        state: PhaseState::Failed,
-                        detail: Some("5xx 4.2%".into()),
-                    },
-                    CardPhase {
-                        key: "resolved".into(),
-                        label: "Resolved".into(),
-                        state: PhaseState::Pending,
-                        detail: None,
-                    },
-                ],
-                metrics: vec![
-                    CardMetric {
-                        label: "5xx".into(),
-                        value: "4.2".into(),
-                        unit: Some("%".into()),
-                    },
-                    CardMetric {
-                        label: "p99".into(),
-                        value: "840".into(),
-                        unit: Some("ms".into()),
-                    },
-                ],
-                actions: vec![],
-                pinned: true,
-                created_at: now,
-                updated_at: now,
-            },
-        );
-        cards.insert(
-            "deploy:payments:v1.42".to_string(),
-            LiveCard {
-                id: EntityId::now(),
-                entity_key: "deploy:payments:v1.42".into(),
-                channel_id: ch_general.id,
-                title: "Payments v1.42 Canary".into(),
-                status: CardStatus::Running,
-                phases: vec![
-                    CardPhase {
-                        key: "build".into(),
-                        label: "Build".into(),
-                        state: PhaseState::Done,
-                        detail: None,
-                    },
-                    CardPhase {
-                        key: "canary-50".into(),
-                        label: "Canary 50%".into(),
-                        state: PhaseState::Active,
-                        detail: Some("err 0.01%".into()),
-                    },
-                    CardPhase {
-                        key: "prod-100".into(),
-                        label: "Prod 100%".into(),
-                        state: PhaseState::Pending,
-                        detail: None,
-                    },
-                ],
-                metrics: vec![
-                    CardMetric {
-                        label: "p99".into(),
-                        value: "118".into(),
-                        unit: Some("ms".into()),
-                    },
-                    CardMetric {
-                        label: "err".into(),
-                        value: "0.01".into(),
-                        unit: Some("%".into()),
-                    },
-                ],
-                actions: vec![],
-                pinned: true,
-                created_at: now,
-                updated_at: now,
-            },
-        );
-
-        Self {
-            workspace_id,
-            cards: Arc::new(RwLock::new(cards)),
-            channels: Arc::new(RwLock::new(vec![
-                ch_general,
-                ch_alerts,
-                ch_payments,
-                ch_rfc,
-            ])),
-            messages: Arc::new(RwLock::new(messages)),
-        }
-    }
-}
-
-impl CardStore for InMemoryStore {
-    async fn upsert_card(&self, card: LiveCard) -> Result<LiveCard, DbError> {
-        let mut guard = self.cards.write().await;
-        let stored = match guard.get(&card.entity_key) {
-            Some(existing) => LiveCard {
-                id: existing.id,
-                created_at: existing.created_at,
-                ..card
-            },
-            None => card,
-        };
-        guard.insert(stored.entity_key.clone(), stored.clone());
-        Ok(stored)
-    }
-
-    async fn get_card_by_key(&self, entity_key: &str) -> Result<Option<LiveCard>, DbError> {
-        let guard = self.cards.read().await;
-        Ok(guard.get(entity_key).cloned())
-    }
-
-    async fn list_cards(&self) -> Result<Vec<LiveCard>, DbError> {
-        let guard = self.cards.read().await;
-        let mut cards: Vec<_> = guard.values().cloned().collect();
-        cards.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
-        Ok(cards)
-    }
-}
-
-impl ChatStore for InMemoryStore {
-    async fn create_channel(&self, channel: Channel) -> Result<Channel, DbError> {
-        let mut guard = self.channels.write().await;
-        guard.push(channel.clone());
-        Ok(channel)
-    }
-
-    async fn list_channels(&self) -> Result<Vec<Channel>, DbError> {
-        let guard = self.channels.read().await;
-        Ok(guard.clone())
-    }
-
-    async fn get_channel(&self, channel_id: EntityId) -> Result<Option<Channel>, DbError> {
-        let guard = self.channels.read().await;
-        Ok(guard.iter().find(|c| c.id == channel_id).cloned())
-    }
-
-    async fn append_message(&self, message: Message) -> Result<Message, DbError> {
-        let exists = self
-            .channels
-            .read()
+            })
             .await
-            .iter()
-            .any(|c| c.id == message.channel_id);
-        if !exists {
-            return Err(DbError::NotFound(format!("channel {}", message.channel_id)));
-        }
+            .expect("create ws_a");
+        let ws_b = store
+            .create_workspace(Workspace {
+                id: EntityId::now(),
+                slug: format!("ws-b-{}", EntityId::now()),
+                name: "Workspace B".into(),
+                created_at: now,
+            })
+            .await
+            .expect("create ws_b");
 
-        let mut guard = self.messages.write().await;
-        guard
-            .entry(message.channel_id)
-            .or_default()
-            .push(message.clone());
-        Ok(message)
+        let ch_a = store
+            .create_channel(Channel {
+                id: EntityId::now(),
+                workspace_id: ws_a.id,
+                name: "general".into(),
+                kind: ChannelKind::Text,
+                encrypted: false,
+                created_at: now,
+            })
+            .await
+            .expect("create ch_a");
+        let ch_b = store
+            .create_channel(Channel {
+                id: EntityId::now(),
+                workspace_id: ws_b.id,
+                name: "general".into(),
+                kind: ChannelKind::Text,
+                encrypted: false,
+                created_at: now,
+            })
+            .await
+            .expect("create ch_b");
+
+        // 1. Workspace isolation for channels.
+        assert_eq!(store.list_channels(ws_a.id).await.unwrap().len(), 1);
+        assert!(store.get_channel(ws_a.id, ch_b.id).await.unwrap().is_none());
+
+        // 2. Message idempotency via client_nonce + E2EE excluded from FTS.
+        let alice = ActorRef::User {
+            id: EntityId::now(),
+            handle: "alice".into(),
+        };
+        let m1 = store
+            .append_message(Message {
+                id: EntityId::now(),
+                workspace_id: ws_a.id,
+                channel_id: ch_a.id,
+                thread_id: None,
+                author: alice.clone(),
+                content: MessageContent::plaintext("Investigating INC-402 checkout timeout"),
+                client_nonce: Some("nonce-1".into()),
+                created_at: now,
+            })
+            .await
+            .expect("append m1");
+        let m1_dup = store
+            .append_message(Message {
+                id: EntityId::now(),
+                workspace_id: ws_a.id,
+                channel_id: ch_a.id,
+                thread_id: None,
+                author: alice.clone(),
+                content: MessageContent::plaintext("Duplicate payload should be ignored"),
+                client_nonce: Some("nonce-1".into()),
+                created_at: now,
+            })
+            .await
+            .expect("append m1 dup");
+        assert_eq!(m1.id, m1_dup.id);
+        assert_eq!(
+            store
+                .list_messages(ws_a.id, ch_a.id, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Encrypted message must not leak into FTS search.
+        store
+            .append_message(Message {
+                id: EntityId::now(),
+                workspace_id: ws_a.id,
+                channel_id: ch_a.id,
+                thread_id: None,
+                author: alice.clone(),
+                content: MessageContent::Encrypted {
+                    epoch: 1,
+                    ciphertext: b"secret-token-xyz".to_vec(),
+                },
+                client_nonce: None,
+                created_at: now,
+            })
+            .await
+            .expect("append encrypted");
+
+        // 3. FTS search scoped by workspace_id.
+        let hits_a = store
+            .search_messages(ws_a.id, "INC-402", 10)
+            .await
+            .expect("search ws_a");
+        assert_eq!(hits_a.len(), 1);
+        assert_eq!(hits_a[0].message_id, m1.id);
+        let hits_b = store
+            .search_messages(ws_b.id, "INC-402", 10)
+            .await
+            .expect("search ws_b");
+        assert!(hits_b.is_empty());
+
+        // 4. LiveCard idempotency + version bump + workspace isolation.
+        let c1 = store
+            .upsert_card(LiveCard {
+                id: EntityId::now(),
+                workspace_id: ws_a.id,
+                entity_key: "deploy:api:v1".into(),
+                channel_id: ch_a.id,
+                title: "API v1".into(),
+                status: CardStatus::Running,
+                version: 1,
+                phases: vec![],
+                metrics: vec![],
+                actions: vec![],
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("upsert c1");
+        assert_eq!(c1.version, 1);
+
+        let c2 = store
+            .upsert_card(LiveCard {
+                id: EntityId::now(),
+                workspace_id: ws_a.id,
+                entity_key: "deploy:api:v1".into(),
+                channel_id: ch_a.id,
+                title: "API v1".into(),
+                status: CardStatus::Succeeded,
+                version: 1,
+                phases: vec![],
+                metrics: vec![],
+                actions: vec![],
+                pinned: true,
+                created_at: now,
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("upsert c2");
+        assert_eq!(c1.id, c2.id);
+        assert_eq!(c2.version, 2);
+        assert!(
+            store
+                .get_card_by_key(ws_b.id, "deploy:api:v1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. EventLogStore monotonic seq + replay + read_cursors.
+        let e1 = store
+            .append_workspace_event(ws_a.id, "message_created", "{}".into())
+            .await
+            .expect("event 1");
+        let e2 = store
+            .append_workspace_event(ws_a.id, "card_upserted", "{}".into())
+            .await
+            .expect("event 2");
+        assert_eq!(e1.seq, 1);
+        assert_eq!(e2.seq, 2);
+        assert_eq!(store.latest_workspace_seq(ws_a.id).await.unwrap(), 2);
+        assert_eq!(store.latest_workspace_seq(ws_b.id).await.unwrap(), 0);
+
+        let replayed = store
+            .replay_workspace_events(ws_a.id, 1, 10)
+            .await
+            .expect("replay");
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].seq, 2);
+
+        let user_id = EntityId::now();
+        store
+            .upsert_read_cursor(ReadCursor {
+                user_id,
+                workspace_id: ws_a.id,
+                channel_id: ch_a.id,
+                last_read_seq: 2,
+                updated_at: now,
+            })
+            .await
+            .expect("upsert cursor");
+        let cursors = store.list_read_cursors(user_id, ws_a.id).await.unwrap();
+        assert_eq!(cursors.len(), 1);
+        assert_eq!(cursors[0].last_read_seq, 2);
     }
 
-    async fn list_messages(
-        &self,
-        channel_id: EntityId,
-        limit: usize,
-    ) -> Result<Vec<Message>, DbError> {
-        let guard = self.messages.read().await;
-        let msgs = guard.get(&channel_id).cloned().unwrap_or_default();
-        let start = msgs.len().saturating_sub(limit);
-        Ok(msgs[start..].to_vec())
+    #[tokio::test]
+    async fn contract_suite_in_memory() {
+        run_store_contract_suite(InMemoryStore::default()).await;
+    }
+
+    #[tokio::test]
+    async fn contract_suite_sqlite() {
+        let store = SqliteStore::in_memory().await.expect("sqlite in-memory");
+        run_store_contract_suite(store).await;
     }
 }

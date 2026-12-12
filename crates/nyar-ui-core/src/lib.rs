@@ -175,17 +175,18 @@ fn default_attention_for(status: CardStatus) -> AttentionLevel {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use nyar_core::ChannelKind;
+    use nyar_core::{ActorRef, ChannelKind, MessageContent};
 
     use super::*;
 
     #[test]
     fn deduplicates_messages_and_sorts_cards_by_attention() {
         let mut state = AppState::new("http://127.0.0.1:8080", "alice");
+        let ws_id = EntityId::now();
         let ch_id = EntityId::now();
         state.set_channels(vec![Channel {
             id: ch_id,
-            workspace_id: EntityId::now(),
+            workspace_id: ws_id,
             name: "general".into(),
             kind: ChannelKind::Text,
             encrypted: false,
@@ -194,10 +195,12 @@ mod tests {
 
         let msg = Message {
             id: EntityId::now(),
+            workspace_id: ws_id,
             channel_id: ch_id,
             thread_id: None,
-            author: "alice".into(),
-            body: "ping".into(),
+            author: ActorRef::ephemeral_user("alice"),
+            content: MessageContent::plaintext("ping"),
+            client_nonce: None,
             created_at: Utc::now(),
         };
         state.apply_gateway_event(GatewayEvent::MessageCreated {
@@ -210,10 +213,12 @@ mod tests {
         state.apply_gateway_event(GatewayEvent::CardUpserted {
             card: LiveCard {
                 id: EntityId::now(),
+                workspace_id: ws_id,
                 entity_key: "deploy:ok".into(),
                 channel_id: ch_id,
                 title: "OK".into(),
                 status: CardStatus::Running,
+                version: 1,
                 phases: vec![],
                 metrics: vec![],
                 actions: vec![],
@@ -226,10 +231,12 @@ mod tests {
         state.apply_gateway_event(GatewayEvent::CardUpserted {
             card: LiveCard {
                 id: EntityId::now(),
+                workspace_id: ws_id,
                 entity_key: "icm:crit".into(),
                 channel_id: ch_id,
                 title: "Outage".into(),
                 status: CardStatus::Failed,
+                version: 1,
                 phases: vec![],
                 metrics: vec![],
                 actions: vec![],

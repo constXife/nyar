@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use nyar_core::{Channel, EntityId, LiveCard, Message};
+use nyar_core::{Channel, EntityId, LiveCard, Message, SearchHit, Workspace};
 use nyar_protocol::{
-    ClientFrame, CreateChannelRequest, GatewayEvent, SendMessageRequest, ServerFrame,
-    UpsertCardRequest,
+    ClientFrame, CreateChannelRequest, CreateWorkspaceRequest, GatewayEvent, SendMessageRequest,
+    ServerFrame, UpsertCardRequest,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -21,8 +22,14 @@ pub enum ClientError {
 
 #[derive(Debug, Clone)]
 pub enum GatewayUpdate {
-    Connected { session_id: String },
+    Connected {
+        session_id: String,
+    },
     Event(GatewayEvent),
+    ResyncRequired {
+        workspace_id: EntityId,
+        reason: String,
+    },
     Disconnected(String),
 }
 
@@ -54,20 +61,54 @@ impl NyarClient {
         format!("{ws_base}/v1/gateway")
     }
 
-    pub async fn list_channels(&self) -> Result<Vec<Channel>, ClientError> {
+    pub async fn list_workspaces(&self) -> Result<Vec<Workspace>, ClientError> {
         let resp = self
             .http
-            .get(format!("{}/v1/channels", self.base_url))
+            .get(format!("{}/v1/workspaces", self.base_url))
             .send()
             .await?
             .error_for_status()?;
         Ok(resp.json().await?)
     }
 
-    pub async fn create_channel(&self, req: CreateChannelRequest) -> Result<Channel, ClientError> {
+    pub async fn create_workspace(
+        &self,
+        req: CreateWorkspaceRequest,
+    ) -> Result<Workspace, ClientError> {
         let resp = self
             .http
-            .post(format!("{}/v1/channels", self.base_url))
+            .post(format!("{}/v1/workspaces", self.base_url))
+            .json(&req)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn list_channels(&self, workspace_id: EntityId) -> Result<Vec<Channel>, ClientError> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/workspaces/{workspace_id}/channels",
+                self.base_url
+            ))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn create_channel(
+        &self,
+        workspace_id: EntityId,
+        req: CreateChannelRequest,
+    ) -> Result<Channel, ClientError> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/v1/workspaces/{workspace_id}/channels",
+                self.base_url
+            ))
             .json(&req)
             .send()
             .await?
@@ -77,13 +118,14 @@ impl NyarClient {
 
     pub async fn list_messages(
         &self,
+        workspace_id: EntityId,
         channel_id: EntityId,
         limit: usize,
     ) -> Result<Vec<Message>, ClientError> {
         let resp = self
             .http
             .get(format!(
-                "{}/v1/channels/{channel_id}/messages?limit={limit}",
+                "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/messages?limit={limit}",
                 self.base_url
             ))
             .send()
@@ -94,13 +136,14 @@ impl NyarClient {
 
     pub async fn send_message(
         &self,
+        workspace_id: EntityId,
         channel_id: EntityId,
         req: SendMessageRequest,
     ) -> Result<Message, ClientError> {
         let resp = self
             .http
             .post(format!(
-                "{}/v1/channels/{channel_id}/messages",
+                "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/messages",
                 self.base_url
             ))
             .json(&req)
@@ -110,10 +153,13 @@ impl NyarClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn list_cards(&self) -> Result<Vec<LiveCard>, ClientError> {
+    pub async fn list_cards(&self, workspace_id: EntityId) -> Result<Vec<LiveCard>, ClientError> {
         let resp = self
             .http
-            .get(format!("{}/v1/cards", self.base_url))
+            .get(format!(
+                "{}/v1/workspaces/{workspace_id}/cards",
+                self.base_url
+            ))
             .send()
             .await?
             .error_for_status()?;
@@ -122,11 +168,15 @@ impl NyarClient {
 
     pub async fn upsert_card(
         &self,
+        workspace_id: EntityId,
         req: UpsertCardRequest,
     ) -> Result<serde_json::Value, ClientError> {
         let resp = self
             .http
-            .post(format!("{}/v1/cards", self.base_url))
+            .post(format!(
+                "{}/v1/workspaces/{workspace_id}/cards",
+                self.base_url
+            ))
             .json(&req)
             .send()
             .await?
@@ -134,12 +184,31 @@ impl NyarClient {
         Ok(resp.json().await?)
     }
 
-    /// Runs a resilient Gateway WebSocket loop with `RESUME` on reconnect,
+    pub async fn search_messages(
+        &self,
+        workspace_id: EntityId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, ClientError> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/workspaces/{workspace_id}/search",
+                self.base_url
+            ))
+            .query(&[("q", query), ("limit", &limit.to_string())])
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    /// Runs a resilient Gateway WebSocket loop with per-workspace `RESUME` on reconnect,
     /// pushing live updates into `tx` until the receiver is dropped.
     pub async fn run_gateway_loop(&self, tx: mpsc::Sender<GatewayUpdate>) {
         let ws_url = self.gateway_ws_url();
         let mut session_id: Option<String> = None;
-        let mut last_seq: u64 = 0;
+        let mut last_seq_by_ws: HashMap<EntityId, u64> = HashMap::new();
 
         loop {
             if tx.is_closed() {
@@ -150,16 +219,18 @@ impl NyarClient {
                 Ok((ws, _)) => {
                     let (mut writer, mut reader) = ws.split();
 
-                    // If we had a previous session, replay missed events via RESUME.
-                    if let Some(prev_session) = &session_id
-                        && last_seq > 0
-                    {
-                        let resume = ClientFrame::Resume {
-                            session_id: prev_session.clone(),
-                            last_seq,
-                        };
-                        if let Ok(text) = serde_json::to_string(&resume) {
-                            let _ = writer.send(WsMessage::Text(text.into())).await;
+                    if let Some(prev_session) = &session_id {
+                        for (&ws_id, &last_seq) in &last_seq_by_ws {
+                            if last_seq > 0 {
+                                let resume = ClientFrame::Resume {
+                                    session_id: prev_session.clone(),
+                                    workspace_id: Some(ws_id),
+                                    last_seq,
+                                };
+                                if let Ok(text) = serde_json::to_string(&resume) {
+                                    let _ = writer.send(WsMessage::Text(text.into())).await;
+                                }
+                            }
                         }
                     }
 
@@ -184,9 +255,29 @@ impl NyarClient {
                                             return;
                                         }
                                     }
-                                    ServerFrame::Event { seq, payload } => {
-                                        last_seq = last_seq.max(seq);
+                                    ServerFrame::Event {
+                                        workspace_id,
+                                        seq,
+                                        payload,
+                                    } => {
+                                        let entry = last_seq_by_ws.entry(workspace_id).or_insert(0);
+                                        *entry = (*entry).max(seq);
                                         if tx.send(GatewayUpdate::Event(payload)).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    ServerFrame::ResyncRequired {
+                                        workspace_id,
+                                        reason,
+                                    } => {
+                                        if tx
+                                            .send(GatewayUpdate::ResyncRequired {
+                                                workspace_id,
+                                                reason,
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
                                             return;
                                         }
                                     }

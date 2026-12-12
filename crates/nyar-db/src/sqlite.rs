@@ -1,0 +1,731 @@
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use nyar_core::{
+    ActorRef, CardAction, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, EntityId,
+    LiveCard, Message, MessageContent, ReadCursor, SearchHit, Workspace, WorkspaceEventRecord,
+};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Row, SqlitePool};
+
+use crate::traits::{CardStore, ChatStore, DbError, EventLogStore, SearchStore, WorkspaceStore};
+
+static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
+
+/// Production-grade single-node SQLite store (WAL, FTS5, transactional event_log).
+#[derive(Debug, Clone)]
+pub struct SqliteStore {
+    pool: SqlitePool,
+}
+
+impl SqliteStore {
+    pub async fn connect(database_url: &str) -> Result<Self, DbError> {
+        let options = SqliteConnectOptions::from_str(database_url)
+            .map_err(|e| DbError::Internal(e.to_string()))?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(options)
+            .await
+            .map_err(|e| DbError::Internal(e.to_string()))?;
+
+        SQLITE_MIGRATOR
+            .run(&pool)
+            .await
+            .map_err(|e| DbError::Internal(format!("migration failed: {e}")))?;
+
+        Ok(Self { pool })
+    }
+
+    pub async fn in_memory() -> Result<Self, DbError> {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .map_err(|e| DbError::Internal(e.to_string()))?
+            .foreign_keys(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(|e| DbError::Internal(e.to_string()))?;
+
+        SQLITE_MIGRATOR
+            .run(&pool)
+            .await
+            .map_err(|e| DbError::Internal(format!("migration failed: {e}")))?;
+
+        Ok(Self { pool })
+    }
+
+    /// Ensures at least one default workspace + `#general` channel exists and returns its ID.
+    pub async fn ensure_default_workspace(&self) -> Result<EntityId, DbError> {
+        let existing = self.list_workspaces().await?;
+        if let Some(ws) = existing.first() {
+            return Ok(ws.id);
+        }
+
+        let now = Utc::now();
+        let ws = self
+            .create_workspace(Workspace {
+                id: EntityId::now(),
+                slug: "default".into(),
+                name: "Default Workspace".into(),
+                created_at: now,
+            })
+            .await?;
+
+        self.create_channel(Channel {
+            id: EntityId::now(),
+            workspace_id: ws.id,
+            name: "general".into(),
+            kind: ChannelKind::Text,
+            encrypted: false,
+            created_at: now,
+        })
+        .await?;
+
+        Ok(ws.id)
+    }
+}
+
+fn parse_id(raw: &str) -> Result<EntityId, DbError> {
+    EntityId::from_str(raw).map_err(|e| DbError::Internal(format!("invalid id '{raw}': {e}")))
+}
+
+fn parse_dt(raw: &str) -> Result<DateTime<Utc>, DbError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| DbError::Internal(format!("invalid timestamp '{raw}': {e}")))
+}
+
+fn map_sqlx(err: sqlx::Error) -> DbError {
+    if let sqlx::Error::Database(ref db_err) = err
+        && db_err.is_unique_violation()
+    {
+        return DbError::Conflict(db_err.message().to_string());
+    }
+    DbError::Internal(err.to_string())
+}
+
+fn parse_channel_kind(raw: &str) -> Result<ChannelKind, DbError> {
+    match raw {
+        "text" => Ok(ChannelKind::Text),
+        "forum" => Ok(ChannelKind::Forum),
+        "voice" => Ok(ChannelKind::Voice),
+        other => Err(DbError::Internal(format!("unknown channel kind '{other}'"))),
+    }
+}
+
+fn channel_kind_str(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Text => "text",
+        ChannelKind::Forum => "forum",
+        ChannelKind::Voice => "voice",
+    }
+}
+
+fn parse_card_status(raw: &str) -> Result<CardStatus, DbError> {
+    serde_json::from_str(&format!("\"{raw}\""))
+        .map_err(|e| DbError::Internal(format!("unknown card status '{raw}': {e}")))
+}
+
+fn card_status_str(status: CardStatus) -> &'static str {
+    match status {
+        CardStatus::Pending => "pending",
+        CardStatus::Running => "running",
+        CardStatus::Degraded => "degraded",
+        CardStatus::Succeeded => "succeeded",
+        CardStatus::Failed => "failed",
+        CardStatus::Cancelled => "cancelled",
+    }
+}
+
+fn decode_message_row(row: &sqlx::sqlite::SqliteRow) -> Result<Message, DbError> {
+    let id_str: String = row.try_get("id").map_err(map_sqlx)?;
+    let ws_str: String = row.try_get("workspace_id").map_err(map_sqlx)?;
+    let ch_str: String = row.try_get("channel_id").map_err(map_sqlx)?;
+    let thread_str: Option<String> = row.try_get("thread_id").map_err(map_sqlx)?;
+    let author_json: String = row.try_get("author_json").map_err(map_sqlx)?;
+    let content_json: String = row.try_get("content_json").map_err(map_sqlx)?;
+    let client_nonce: Option<String> = row.try_get("client_nonce").map_err(map_sqlx)?;
+    let created_str: String = row.try_get("created_at").map_err(map_sqlx)?;
+
+    let author: ActorRef = serde_json::from_str(&author_json)
+        .map_err(|e| DbError::Internal(format!("invalid author_json: {e}")))?;
+    let content: MessageContent = serde_json::from_str(&content_json)
+        .map_err(|e| DbError::Internal(format!("invalid content_json: {e}")))?;
+
+    Ok(Message {
+        id: parse_id(&id_str)?,
+        workspace_id: parse_id(&ws_str)?,
+        channel_id: parse_id(&ch_str)?,
+        thread_id: thread_str.as_deref().map(parse_id).transpose()?,
+        author,
+        content,
+        client_nonce,
+        created_at: parse_dt(&created_str)?,
+    })
+}
+
+fn decode_card_row(row: &sqlx::sqlite::SqliteRow) -> Result<LiveCard, DbError> {
+    let id_str: String = row.try_get("id").map_err(map_sqlx)?;
+    let ws_str: String = row.try_get("workspace_id").map_err(map_sqlx)?;
+    let entity_key: String = row.try_get("entity_key").map_err(map_sqlx)?;
+    let ch_str: String = row.try_get("channel_id").map_err(map_sqlx)?;
+    let title: String = row.try_get("title").map_err(map_sqlx)?;
+    let status_str: String = row.try_get("status").map_err(map_sqlx)?;
+    let version: i64 = row.try_get("version").map_err(map_sqlx)?;
+    let phases_json: String = row.try_get("phases_json").map_err(map_sqlx)?;
+    let metrics_json: String = row.try_get("metrics_json").map_err(map_sqlx)?;
+    let actions_json: String = row.try_get("actions_json").map_err(map_sqlx)?;
+    let pinned: i64 = row.try_get("pinned").map_err(map_sqlx)?;
+    let created_str: String = row.try_get("created_at").map_err(map_sqlx)?;
+    let updated_str: String = row.try_get("updated_at").map_err(map_sqlx)?;
+
+    let phases: Vec<CardPhase> = serde_json::from_str(&phases_json)
+        .map_err(|e| DbError::Internal(format!("invalid phases_json: {e}")))?;
+    let metrics: Vec<CardMetric> = serde_json::from_str(&metrics_json)
+        .map_err(|e| DbError::Internal(format!("invalid metrics_json: {e}")))?;
+    let actions: Vec<CardAction> = serde_json::from_str(&actions_json)
+        .map_err(|e| DbError::Internal(format!("invalid actions_json: {e}")))?;
+
+    Ok(LiveCard {
+        id: parse_id(&id_str)?,
+        workspace_id: parse_id(&ws_str)?,
+        entity_key,
+        channel_id: parse_id(&ch_str)?,
+        title,
+        status: parse_card_status(&status_str)?,
+        version: version as u64,
+        phases,
+        metrics,
+        actions,
+        pinned: pinned != 0,
+        created_at: parse_dt(&created_str)?,
+        updated_at: parse_dt(&updated_str)?,
+    })
+}
+
+#[async_trait]
+impl WorkspaceStore for SqliteStore {
+    async fn create_workspace(&self, workspace: Workspace) -> Result<Workspace, DbError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        sqlx::query("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?1, ?2, ?3, ?4)")
+            .bind(workspace.id.to_string())
+            .bind(&workspace.slug)
+            .bind(&workspace.name)
+            .bind(workspace.created_at.to_rfc3339())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+
+        sqlx::query("INSERT INTO workspace_seq (workspace_id, last_seq) VALUES (?1, 0)")
+            .bind(workspace.id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(workspace)
+    }
+
+    async fn list_workspaces(&self) -> Result<Vec<Workspace>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, slug, name, created_at FROM workspaces ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.iter()
+            .map(|r| {
+                Ok(Workspace {
+                    id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                    slug: r.try_get("slug").map_err(map_sqlx)?,
+                    name: r.try_get("name").map_err(map_sqlx)?,
+                    created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn get_workspace(&self, workspace_id: EntityId) -> Result<Option<Workspace>, DbError> {
+        let row = sqlx::query("SELECT id, slug, name, created_at FROM workspaces WHERE id = ?1")
+            .bind(workspace_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+
+        row.map(|r| {
+            Ok(Workspace {
+                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                slug: r.try_get("slug").map_err(map_sqlx)?,
+                name: r.try_get("name").map_err(map_sqlx)?,
+                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn get_workspace_by_slug(&self, slug: &str) -> Result<Option<Workspace>, DbError> {
+        let row = sqlx::query("SELECT id, slug, name, created_at FROM workspaces WHERE slug = ?1")
+            .bind(slug)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+
+        row.map(|r| {
+            Ok(Workspace {
+                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                slug: r.try_get("slug").map_err(map_sqlx)?,
+                name: r.try_get("name").map_err(map_sqlx)?,
+                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+            })
+        })
+        .transpose()
+    }
+}
+
+#[async_trait]
+impl ChatStore for SqliteStore {
+    async fn create_channel(&self, channel: Channel) -> Result<Channel, DbError> {
+        sqlx::query(
+            "INSERT INTO channels (id, workspace_id, name, kind, encrypted, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(channel.id.to_string())
+        .bind(channel.workspace_id.to_string())
+        .bind(&channel.name)
+        .bind(channel_kind_str(channel.kind))
+        .bind(i64::from(channel.encrypted))
+        .bind(channel.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        Ok(channel)
+    }
+
+    async fn list_channels(&self, workspace_id: EntityId) -> Result<Vec<Channel>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, kind, encrypted, created_at
+             FROM channels WHERE workspace_id = ?1 ORDER BY created_at ASC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.iter()
+            .map(|r| {
+                Ok(Channel {
+                    id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                    workspace_id: parse_id(
+                        &r.try_get::<String, _>("workspace_id").map_err(map_sqlx)?,
+                    )?,
+                    name: r.try_get("name").map_err(map_sqlx)?,
+                    kind: parse_channel_kind(&r.try_get::<String, _>("kind").map_err(map_sqlx)?)?,
+                    encrypted: r.try_get::<i64, _>("encrypted").map_err(map_sqlx)? != 0,
+                    created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn get_channel(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<Option<Channel>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, workspace_id, name, kind, encrypted, created_at
+             FROM channels WHERE workspace_id = ?1 AND id = ?2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(channel_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        row.map(|r| {
+            Ok(Channel {
+                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                workspace_id: parse_id(&r.try_get::<String, _>("workspace_id").map_err(map_sqlx)?)?,
+                name: r.try_get("name").map_err(map_sqlx)?,
+                kind: parse_channel_kind(&r.try_get::<String, _>("kind").map_err(map_sqlx)?)?,
+                encrypted: r.try_get::<i64, _>("encrypted").map_err(map_sqlx)? != 0,
+                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn append_message(&self, message: Message) -> Result<Message, DbError> {
+        let channel = self
+            .get_channel(message.workspace_id, message.channel_id)
+            .await?;
+        if channel.is_none() {
+            return Err(DbError::NotFound(format!("channel {}", message.channel_id)));
+        }
+
+        let author_key = message.author.actor_key();
+        let author_name = message.author.display_name().to_string();
+
+        if let Some(ref nonce) = message.client_nonce {
+            let existing = sqlx::query(
+                "SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+                 FROM messages
+                 WHERE workspace_id = ?1 AND channel_id = ?2 AND author_key = ?3 AND client_nonce = ?4",
+            )
+            .bind(message.workspace_id.to_string())
+            .bind(message.channel_id.to_string())
+            .bind(&author_key)
+            .bind(nonce)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+
+            if let Some(row) = existing {
+                return decode_message_row(&row);
+            }
+        }
+
+        let author_json =
+            serde_json::to_string(&message.author).map_err(|e| DbError::Internal(e.to_string()))?;
+        let content_json = serde_json::to_string(&message.content)
+            .map_err(|e| DbError::Internal(e.to_string()))?;
+        let plaintext_body = message.content.as_plaintext().map(ToOwned::to_owned);
+
+        sqlx::query(
+            "INSERT INTO messages
+                (id, workspace_id, channel_id, thread_id, author_key, author_name, author_json, content_json, plaintext_body, client_nonce, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .bind(message.id.to_string())
+        .bind(message.workspace_id.to_string())
+        .bind(message.channel_id.to_string())
+        .bind(message.thread_id.map(|id| id.to_string()))
+        .bind(&author_key)
+        .bind(&author_name)
+        .bind(&author_json)
+        .bind(&content_json)
+        .bind(&plaintext_body)
+        .bind(&message.client_nonce)
+        .bind(message.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        Ok(message)
+    }
+
+    async fn list_messages(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        limit: usize,
+    ) -> Result<Vec<Message>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+             FROM (
+                 SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+                 FROM messages
+                 WHERE workspace_id = ?1 AND channel_id = ?2
+                 ORDER BY id DESC
+                 LIMIT ?3
+             )
+             ORDER BY id ASC",
+        )
+        .bind(workspace_id.to_string())
+        .bind(channel_id.to_string())
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.iter().map(decode_message_row).collect()
+    }
+}
+
+#[async_trait]
+impl CardStore for SqliteStore {
+    async fn upsert_card(&self, card: LiveCard) -> Result<LiveCard, DbError> {
+        let phases_json =
+            serde_json::to_string(&card.phases).map_err(|e| DbError::Internal(e.to_string()))?;
+        let metrics_json =
+            serde_json::to_string(&card.metrics).map_err(|e| DbError::Internal(e.to_string()))?;
+        let actions_json =
+            serde_json::to_string(&card.actions).map_err(|e| DbError::Internal(e.to_string()))?;
+
+        let row = sqlx::query(
+            "INSERT INTO live_cards
+                (id, workspace_id, entity_key, channel_id, title, status, version, phases_json, metrics_json, actions_json, pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(workspace_id, entity_key) DO UPDATE SET
+                channel_id = excluded.channel_id,
+                title = excluded.title,
+                status = excluded.status,
+                version = live_cards.version + 1,
+                phases_json = excluded.phases_json,
+                metrics_json = excluded.metrics_json,
+                actions_json = excluded.actions_json,
+                pinned = excluded.pinned,
+                updated_at = excluded.updated_at
+             RETURNING id, workspace_id, entity_key, channel_id, title, status, version, phases_json, metrics_json, actions_json, pinned, created_at, updated_at",
+        )
+        .bind(card.id.to_string())
+        .bind(card.workspace_id.to_string())
+        .bind(&card.entity_key)
+        .bind(card.channel_id.to_string())
+        .bind(&card.title)
+        .bind(card_status_str(card.status))
+        .bind(&phases_json)
+        .bind(&metrics_json)
+        .bind(&actions_json)
+        .bind(i64::from(card.pinned))
+        .bind(card.created_at.to_rfc3339())
+        .bind(card.updated_at.to_rfc3339())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        decode_card_row(&row)
+    }
+
+    async fn get_card_by_key(
+        &self,
+        workspace_id: EntityId,
+        entity_key: &str,
+    ) -> Result<Option<LiveCard>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, workspace_id, entity_key, channel_id, title, status, version, phases_json, metrics_json, actions_json, pinned, created_at, updated_at
+             FROM live_cards WHERE workspace_id = ?1 AND entity_key = ?2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(entity_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        row.as_ref().map(decode_card_row).transpose()
+    }
+
+    async fn list_cards(&self, workspace_id: EntityId) -> Result<Vec<LiveCard>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, entity_key, channel_id, title, status, version, phases_json, metrics_json, actions_json, pinned, created_at, updated_at
+             FROM live_cards WHERE workspace_id = ?1 ORDER BY updated_at DESC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.iter().map(decode_card_row).collect()
+    }
+}
+
+#[async_trait]
+impl EventLogStore for SqliteStore {
+    async fn append_workspace_event(
+        &self,
+        workspace_id: EntityId,
+        event_type: &str,
+        payload_json: String,
+    ) -> Result<WorkspaceEventRecord, DbError> {
+        let now = Utc::now();
+        let ws_str = workspace_id.to_string();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+
+        let seq_row = sqlx::query(
+            "UPDATE workspace_seq SET last_seq = last_seq + 1 WHERE workspace_id = ?1 RETURNING last_seq",
+        )
+        .bind(&ws_str)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        let seq = match seq_row {
+            Some(row) => row.try_get::<i64, _>("last_seq").map_err(map_sqlx)? as u64,
+            None => {
+                return Err(DbError::NotFound(format!("workspace {workspace_id}")));
+            }
+        };
+
+        sqlx::query(
+            "INSERT INTO workspace_events (workspace_id, seq, event_type, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(&ws_str)
+        .bind(seq as i64)
+        .bind(event_type)
+        .bind(&payload_json)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        tx.commit().await.map_err(map_sqlx)?;
+
+        Ok(WorkspaceEventRecord {
+            workspace_id,
+            seq,
+            event_type: event_type.to_string(),
+            payload_json,
+            created_at: now,
+        })
+    }
+
+    async fn replay_workspace_events(
+        &self,
+        workspace_id: EntityId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceEventRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT workspace_id, seq, event_type, payload_json, created_at
+             FROM workspace_events
+             WHERE workspace_id = ?1 AND seq > ?2
+             ORDER BY seq ASC
+             LIMIT ?3",
+        )
+        .bind(workspace_id.to_string())
+        .bind(after_seq as i64)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.iter()
+            .map(|r| {
+                Ok(WorkspaceEventRecord {
+                    workspace_id: parse_id(
+                        &r.try_get::<String, _>("workspace_id").map_err(map_sqlx)?,
+                    )?,
+                    seq: r.try_get::<i64, _>("seq").map_err(map_sqlx)? as u64,
+                    event_type: r.try_get("event_type").map_err(map_sqlx)?,
+                    payload_json: r.try_get("payload_json").map_err(map_sqlx)?,
+                    created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn latest_workspace_seq(&self, workspace_id: EntityId) -> Result<u64, DbError> {
+        let row = sqlx::query("SELECT last_seq FROM workspace_seq WHERE workspace_id = ?1")
+            .bind(workspace_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+
+        match row {
+            Some(r) => Ok(r.try_get::<i64, _>("last_seq").map_err(map_sqlx)? as u64),
+            None => Ok(0),
+        }
+    }
+
+    async fn upsert_read_cursor(&self, cursor: ReadCursor) -> Result<ReadCursor, DbError> {
+        sqlx::query(
+            "INSERT INTO read_cursors (user_id, workspace_id, channel_id, last_read_seq, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(user_id, workspace_id, channel_id) DO UPDATE SET
+                last_read_seq = MAX(read_cursors.last_read_seq, excluded.last_read_seq),
+                updated_at = excluded.updated_at",
+        )
+        .bind(cursor.user_id.to_string())
+        .bind(cursor.workspace_id.to_string())
+        .bind(cursor.channel_id.to_string())
+        .bind(cursor.last_read_seq as i64)
+        .bind(cursor.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        Ok(cursor)
+    }
+
+    async fn list_read_cursors(
+        &self,
+        user_id: EntityId,
+        workspace_id: EntityId,
+    ) -> Result<Vec<ReadCursor>, DbError> {
+        let rows = sqlx::query(
+            "SELECT user_id, workspace_id, channel_id, last_read_seq, updated_at
+             FROM read_cursors WHERE user_id = ?1 AND workspace_id = ?2",
+        )
+        .bind(user_id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.iter()
+            .map(|r| {
+                Ok(ReadCursor {
+                    user_id: parse_id(&r.try_get::<String, _>("user_id").map_err(map_sqlx)?)?,
+                    workspace_id: parse_id(
+                        &r.try_get::<String, _>("workspace_id").map_err(map_sqlx)?,
+                    )?,
+                    channel_id: parse_id(&r.try_get::<String, _>("channel_id").map_err(map_sqlx)?)?,
+                    last_read_seq: r.try_get::<i64, _>("last_read_seq").map_err(map_sqlx)? as u64,
+                    updated_at: parse_dt(&r.try_get::<String, _>("updated_at").map_err(map_sqlx)?)?,
+                })
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl SearchStore for SqliteStore {
+    async fn search_messages(
+        &self,
+        workspace_id: EntityId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, DbError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Escape FTS5 special characters by quoting each whitespace-separated term.
+        let fts_query = trimmed
+            .split_whitespace()
+            .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let rows = sqlx::query(
+            "SELECT message_id, workspace_id, channel_id, author_name, body, created_at
+             FROM messages_fts
+             WHERE workspace_id = ?1 AND messages_fts MATCH ?2
+             ORDER BY rank
+             LIMIT ?3",
+        )
+        .bind(workspace_id.to_string())
+        .bind(&fts_query)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        rows.iter()
+            .map(|r| {
+                Ok(SearchHit {
+                    message_id: parse_id(&r.try_get::<String, _>("message_id").map_err(map_sqlx)?)?,
+                    workspace_id: parse_id(
+                        &r.try_get::<String, _>("workspace_id").map_err(map_sqlx)?,
+                    )?,
+                    channel_id: parse_id(&r.try_get::<String, _>("channel_id").map_err(map_sqlx)?)?,
+                    author_name: r.try_get("author_name").map_err(map_sqlx)?,
+                    snippet: r.try_get("body").map_err(map_sqlx)?,
+                    created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+                })
+            })
+            .collect()
+    }
+}

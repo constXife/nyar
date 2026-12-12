@@ -29,6 +29,7 @@ nyar-server = { path = "crates/nyar-server" }
 nyar-client = { path = "crates/nyar-client" }
 nyar-ui-core = { path = "crates/nyar-ui-core" }
 
+async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
@@ -36,6 +37,7 @@ futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.26"

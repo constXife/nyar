@@ -25,3 +25,11 @@ impl std::fmt::Display for EntityId {
         self.0.fmt(f)
     }
 }
+
+impl std::str::FromStr for EntityId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(s).map(Self)
+    }
+}

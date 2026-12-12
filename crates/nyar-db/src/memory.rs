@@ -1,0 +1,574 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use nyar_core::{
+    ActorRef, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, EntityId, LiveCard, Message,
+    MessageContent, PhaseState, ReadCursor, SearchHit, Workspace, WorkspaceEventRecord,
+};
+use tokio::sync::RwLock;
+
+use crate::traits::{CardStore, ChatStore, DbError, EventLogStore, SearchStore, WorkspaceStore};
+
+type MessageMap = HashMap<(EntityId, EntityId), Vec<Message>>;
+type CursorMap = HashMap<(EntityId, EntityId, EntityId), ReadCursor>;
+
+/// Lightweight in-memory store for unit tests and local UX demo (`NYAR_DEMO=1`).
+#[derive(Debug, Clone)]
+pub struct InMemoryStore {
+    default_workspace_id: EntityId,
+    workspaces: Arc<RwLock<Vec<Workspace>>>,
+    cards: Arc<RwLock<HashMap<(EntityId, String), LiveCard>>>,
+    channels: Arc<RwLock<Vec<Channel>>>,
+    messages: Arc<RwLock<MessageMap>>,
+    events: Arc<RwLock<HashMap<EntityId, Vec<WorkspaceEventRecord>>>>,
+    cursors: Arc<RwLock<CursorMap>>,
+}
+
+impl Default for InMemoryStore {
+    fn default() -> Self {
+        let now = Utc::now();
+        let workspace_id = EntityId::now();
+        let ws = Workspace {
+            id: workspace_id,
+            slug: "default".into(),
+            name: "Default Workspace".into(),
+            created_at: now,
+        };
+        let general = Channel {
+            id: EntityId::now(),
+            workspace_id,
+            name: "general".into(),
+            kind: ChannelKind::Text,
+            encrypted: false,
+            created_at: now,
+        };
+        Self {
+            default_workspace_id: workspace_id,
+            workspaces: Arc::new(RwLock::new(vec![ws])),
+            cards: Arc::new(RwLock::new(HashMap::new())),
+            channels: Arc::new(RwLock::new(vec![general])),
+            messages: Arc::new(RwLock::new(HashMap::new())),
+            events: Arc::new(RwLock::new(HashMap::new())),
+            cursors: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl InMemoryStore {
+    pub fn default_workspace_id(&self) -> EntityId {
+        self.default_workspace_id
+    }
+
+    /// Pre-populated store for local UX preview (`NYAR_DEMO=1`).
+    pub fn with_demo_data() -> Self {
+        let workspace_id = EntityId::now();
+        let now = Utc::now();
+
+        let ws = Workspace {
+            id: workspace_id,
+            slug: "acme-core".into(),
+            name: "Acme Core".into(),
+            created_at: now,
+        };
+
+        let ch_general = Channel {
+            id: EntityId::now(),
+            workspace_id,
+            name: "general".into(),
+            kind: ChannelKind::Text,
+            encrypted: false,
+            created_at: now,
+        };
+        let ch_alerts = Channel {
+            id: EntityId::now(),
+            workspace_id,
+            name: "ops-alerts".into(),
+            kind: ChannelKind::Text,
+            encrypted: false,
+            created_at: now,
+        };
+        let ch_payments = Channel {
+            id: EntityId::now(),
+            workspace_id,
+            name: "payments-dev".into(),
+            kind: ChannelKind::Text,
+            encrypted: false,
+            created_at: now,
+        };
+        let ch_rfc = Channel {
+            id: EntityId::now(),
+            workspace_id,
+            name: "rfc-architecture".into(),
+            kind: ChannelKind::Forum,
+            encrypted: false,
+            created_at: now,
+        };
+
+        let mut messages: HashMap<(EntityId, EntityId), Vec<Message>> = HashMap::new();
+        messages.insert(
+            (workspace_id, ch_general.id),
+            vec![
+                Message {
+                    id: EntityId::now(),
+                    workspace_id,
+                    channel_id: ch_general.id,
+                    thread_id: None,
+                    author: ActorRef::ephemeral_user("alice"),
+                    content: MessageContent::plaintext(
+                        "Starting payments v1.42 canary rollout now.",
+                    ),
+                    client_nonce: None,
+                    created_at: now,
+                },
+                Message {
+                    id: EntityId::now(),
+                    workspace_id,
+                    channel_id: ch_general.id,
+                    thread_id: None,
+                    author: ActorRef::ephemeral_user("bob"),
+                    content: MessageContent::plaintext("Watching Grafana latency & error rate."),
+                    client_nonce: None,
+                    created_at: now,
+                },
+            ],
+        );
+        messages.insert(
+            (workspace_id, ch_alerts.id),
+            vec![Message {
+                id: EntityId::now(),
+                workspace_id,
+                channel_id: ch_alerts.id,
+                thread_id: None,
+                author: ActorRef::ephemeral_user("ops-agent"),
+                content: MessageContent::plaintext(
+                    "Suppressed 14 flapping CPU alerts (silent). Escalated INC-402 to #general.",
+                ),
+                client_nonce: None,
+                created_at: now,
+            }],
+        );
+        messages.insert(
+            (workspace_id, ch_payments.id),
+            vec![Message {
+                id: EntityId::now(),
+                workspace_id,
+                channel_id: ch_payments.id,
+                thread_id: None,
+                author: ActorRef::ephemeral_user("alice"),
+                content: MessageContent::plaintext(
+                    "Checkout worker timeout PR #812 is ready for review.",
+                ),
+                client_nonce: None,
+                created_at: now,
+            }],
+        );
+        messages.insert(
+            (workspace_id, ch_rfc.id),
+            vec![Message {
+                id: EntityId::now(),
+                workspace_id,
+                channel_id: ch_rfc.id,
+                thread_id: None,
+                author: ActorRef::ephemeral_user("charlie"),
+                content: MessageContent::plaintext(
+                    "RFC-004: Hybrid E2EE with OpenMLS for DMs & private channels.",
+                ),
+                client_nonce: None,
+                created_at: now,
+            }],
+        );
+
+        let mut cards = HashMap::new();
+        cards.insert(
+            (workspace_id, "icm:INC-402".to_string()),
+            LiveCard {
+                id: EntityId::now(),
+                workspace_id,
+                entity_key: "icm:INC-402".into(),
+                channel_id: ch_general.id,
+                title: "Checkout 5xx spike (eu-west)".into(),
+                status: CardStatus::Failed,
+                version: 1,
+                phases: vec![
+                    CardPhase {
+                        key: "detected".into(),
+                        label: "Detected".into(),
+                        state: PhaseState::Done,
+                        detail: None,
+                    },
+                    CardPhase {
+                        key: "investigating".into(),
+                        label: "Investigating".into(),
+                        state: PhaseState::Failed,
+                        detail: Some("5xx 4.2%".into()),
+                    },
+                    CardPhase {
+                        key: "resolved".into(),
+                        label: "Resolved".into(),
+                        state: PhaseState::Pending,
+                        detail: None,
+                    },
+                ],
+                metrics: vec![
+                    CardMetric {
+                        label: "5xx".into(),
+                        value: "4.2".into(),
+                        unit: Some("%".into()),
+                    },
+                    CardMetric {
+                        label: "p99".into(),
+                        value: "840".into(),
+                        unit: Some("ms".into()),
+                    },
+                ],
+                actions: vec![],
+                pinned: true,
+                created_at: now,
+                updated_at: now,
+            },
+        );
+        cards.insert(
+            (workspace_id, "deploy:payments:v1.42".to_string()),
+            LiveCard {
+                id: EntityId::now(),
+                workspace_id,
+                entity_key: "deploy:payments:v1.42".into(),
+                channel_id: ch_general.id,
+                title: "Payments v1.42 Canary".into(),
+                status: CardStatus::Running,
+                version: 1,
+                phases: vec![
+                    CardPhase {
+                        key: "build".into(),
+                        label: "Build".into(),
+                        state: PhaseState::Done,
+                        detail: None,
+                    },
+                    CardPhase {
+                        key: "canary-50".into(),
+                        label: "Canary 50%".into(),
+                        state: PhaseState::Active,
+                        detail: Some("err 0.01%".into()),
+                    },
+                    CardPhase {
+                        key: "prod-100".into(),
+                        label: "Prod 100%".into(),
+                        state: PhaseState::Pending,
+                        detail: None,
+                    },
+                ],
+                metrics: vec![
+                    CardMetric {
+                        label: "p99".into(),
+                        value: "118".into(),
+                        unit: Some("ms".into()),
+                    },
+                    CardMetric {
+                        label: "err".into(),
+                        value: "0.01".into(),
+                        unit: Some("%".into()),
+                    },
+                ],
+                actions: vec![],
+                pinned: true,
+                created_at: now,
+                updated_at: now,
+            },
+        );
+
+        Self {
+            default_workspace_id: workspace_id,
+            workspaces: Arc::new(RwLock::new(vec![ws])),
+            cards: Arc::new(RwLock::new(cards)),
+            channels: Arc::new(RwLock::new(vec![
+                ch_general,
+                ch_alerts,
+                ch_payments,
+                ch_rfc,
+            ])),
+            messages: Arc::new(RwLock::new(messages)),
+            events: Arc::new(RwLock::new(HashMap::new())),
+            cursors: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl WorkspaceStore for InMemoryStore {
+    async fn create_workspace(&self, workspace: Workspace) -> Result<Workspace, DbError> {
+        let mut guard = self.workspaces.write().await;
+        if guard.iter().any(|w| w.slug == workspace.slug) {
+            return Err(DbError::Conflict(format!(
+                "workspace slug '{}' already exists",
+                workspace.slug
+            )));
+        }
+        guard.push(workspace.clone());
+        Ok(workspace)
+    }
+
+    async fn list_workspaces(&self) -> Result<Vec<Workspace>, DbError> {
+        Ok(self.workspaces.read().await.clone())
+    }
+
+    async fn get_workspace(&self, workspace_id: EntityId) -> Result<Option<Workspace>, DbError> {
+        Ok(self
+            .workspaces
+            .read()
+            .await
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .cloned())
+    }
+
+    async fn get_workspace_by_slug(&self, slug: &str) -> Result<Option<Workspace>, DbError> {
+        Ok(self
+            .workspaces
+            .read()
+            .await
+            .iter()
+            .find(|w| w.slug == slug)
+            .cloned())
+    }
+}
+
+#[async_trait]
+impl CardStore for InMemoryStore {
+    async fn upsert_card(&self, card: LiveCard) -> Result<LiveCard, DbError> {
+        let mut guard = self.cards.write().await;
+        let key = (card.workspace_id, card.entity_key.clone());
+        let stored = match guard.get(&key) {
+            Some(existing) => LiveCard {
+                id: existing.id,
+                created_at: existing.created_at,
+                version: existing.version + 1,
+                ..card
+            },
+            None => LiveCard { version: 1, ..card },
+        };
+        guard.insert(key, stored.clone());
+        Ok(stored)
+    }
+
+    async fn get_card_by_key(
+        &self,
+        workspace_id: EntityId,
+        entity_key: &str,
+    ) -> Result<Option<LiveCard>, DbError> {
+        let guard = self.cards.read().await;
+        Ok(guard.get(&(workspace_id, entity_key.to_string())).cloned())
+    }
+
+    async fn list_cards(&self, workspace_id: EntityId) -> Result<Vec<LiveCard>, DbError> {
+        let guard = self.cards.read().await;
+        let mut cards: Vec<_> = guard
+            .iter()
+            .filter(|((ws_id, _), _)| *ws_id == workspace_id)
+            .map(|(_, c)| c.clone())
+            .collect();
+        cards.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+        Ok(cards)
+    }
+}
+
+#[async_trait]
+impl ChatStore for InMemoryStore {
+    async fn create_channel(&self, channel: Channel) -> Result<Channel, DbError> {
+        let mut guard = self.channels.write().await;
+        if guard
+            .iter()
+            .any(|c| c.workspace_id == channel.workspace_id && c.name == channel.name)
+        {
+            return Err(DbError::Conflict(format!(
+                "channel '{}' already exists",
+                channel.name
+            )));
+        }
+        guard.push(channel.clone());
+        Ok(channel)
+    }
+
+    async fn list_channels(&self, workspace_id: EntityId) -> Result<Vec<Channel>, DbError> {
+        let guard = self.channels.read().await;
+        Ok(guard
+            .iter()
+            .filter(|c| c.workspace_id == workspace_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn get_channel(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<Option<Channel>, DbError> {
+        let guard = self.channels.read().await;
+        Ok(guard
+            .iter()
+            .find(|c| c.workspace_id == workspace_id && c.id == channel_id)
+            .cloned())
+    }
+
+    async fn append_message(&self, message: Message) -> Result<Message, DbError> {
+        let exists = self
+            .channels
+            .read()
+            .await
+            .iter()
+            .any(|c| c.workspace_id == message.workspace_id && c.id == message.channel_id);
+        if !exists {
+            return Err(DbError::NotFound(format!("channel {}", message.channel_id)));
+        }
+
+        let mut guard = self.messages.write().await;
+        let bucket = guard
+            .entry((message.workspace_id, message.channel_id))
+            .or_default();
+
+        if let Some(ref nonce) = message.client_nonce {
+            let actor_key = message.author.actor_key();
+            if let Some(existing) = bucket.iter().find(|m| {
+                m.client_nonce.as_deref() == Some(nonce.as_str())
+                    && m.author.actor_key() == actor_key
+            }) {
+                return Ok(existing.clone());
+            }
+        }
+
+        bucket.push(message.clone());
+        Ok(message)
+    }
+
+    async fn list_messages(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        limit: usize,
+    ) -> Result<Vec<Message>, DbError> {
+        let guard = self.messages.read().await;
+        let msgs = guard
+            .get(&(workspace_id, channel_id))
+            .cloned()
+            .unwrap_or_default();
+        let start = msgs.len().saturating_sub(limit);
+        Ok(msgs[start..].to_vec())
+    }
+}
+
+#[async_trait]
+impl EventLogStore for InMemoryStore {
+    async fn append_workspace_event(
+        &self,
+        workspace_id: EntityId,
+        event_type: &str,
+        payload_json: String,
+    ) -> Result<WorkspaceEventRecord, DbError> {
+        let mut guard = self.events.write().await;
+        let bucket = guard.entry(workspace_id).or_default();
+        let seq = bucket.len() as u64 + 1;
+        let rec = WorkspaceEventRecord {
+            workspace_id,
+            seq,
+            event_type: event_type.to_string(),
+            payload_json,
+            created_at: Utc::now(),
+        };
+        bucket.push(rec.clone());
+        Ok(rec)
+    }
+
+    async fn replay_workspace_events(
+        &self,
+        workspace_id: EntityId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceEventRecord>, DbError> {
+        let guard = self.events.read().await;
+        Ok(guard
+            .get(&workspace_id)
+            .map(|events| {
+                events
+                    .iter()
+                    .filter(|e| e.seq > after_seq)
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    async fn latest_workspace_seq(&self, workspace_id: EntityId) -> Result<u64, DbError> {
+        let guard = self.events.read().await;
+        Ok(guard
+            .get(&workspace_id)
+            .and_then(|v| v.last())
+            .map_or(0, |e| e.seq))
+    }
+
+    async fn upsert_read_cursor(&self, cursor: ReadCursor) -> Result<ReadCursor, DbError> {
+        let mut guard = self.cursors.write().await;
+        let key = (cursor.user_id, cursor.workspace_id, cursor.channel_id);
+        let merged = match guard.get(&key) {
+            Some(prev) => ReadCursor {
+                last_read_seq: prev.last_read_seq.max(cursor.last_read_seq),
+                ..cursor
+            },
+            None => cursor,
+        };
+        guard.insert(key, merged.clone());
+        Ok(merged)
+    }
+
+    async fn list_read_cursors(
+        &self,
+        user_id: EntityId,
+        workspace_id: EntityId,
+    ) -> Result<Vec<ReadCursor>, DbError> {
+        let guard = self.cursors.read().await;
+        Ok(guard
+            .values()
+            .filter(|c| c.user_id == user_id && c.workspace_id == workspace_id)
+            .cloned()
+            .collect())
+    }
+}
+
+#[async_trait]
+impl SearchStore for InMemoryStore {
+    async fn search_messages(
+        &self,
+        workspace_id: EntityId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, DbError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.messages.read().await;
+        let mut hits = Vec::new();
+        for ((ws_id, _), msgs) in guard.iter() {
+            if *ws_id != workspace_id {
+                continue;
+            }
+            for m in msgs {
+                if let Some(body) = m.content.as_plaintext()
+                    && body.to_lowercase().contains(&needle)
+                {
+                    hits.push(SearchHit {
+                        message_id: m.id,
+                        workspace_id: m.workspace_id,
+                        channel_id: m.channel_id,
+                        author_name: m.author.display_name().to_string(),
+                        snippet: body.to_string(),
+                        created_at: m.created_at,
+                    });
+                }
+            }
+        }
+        hits.truncate(limit);
+        Ok(hits)
+    }
+}

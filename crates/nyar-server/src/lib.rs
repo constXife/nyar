@@ -10,14 +10,20 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
-use nyar_core::{AttentionLevel, Channel, EntityId, LiveCard, Message};
-use nyar_db::{CardStore, ChatStore, DbError, InMemoryStore};
+use nyar_core::{AttentionLevel, Channel, EntityId, LiveCard, Message, SearchHit, Workspace};
+use nyar_db::{
+    CardStore, ChatStore, DbError, EventLogStore, InMemoryStore, SearchStore, SqliteStore,
+    WorkspaceStore,
+};
 use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
-use nyar_protocol::{CreateChannelRequest, GatewayEvent, SendMessageRequest, UpsertCardRequest};
+use nyar_protocol::{
+    CreateChannelRequest, CreateWorkspaceRequest, GatewayEvent, SendMessageRequest,
+    UpsertCardRequest,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::bus::EventBus;
+use crate::bus::{EventBus, InMemoryEventBus, SequencedEvent};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -32,11 +38,56 @@ impl Default for ServerConfig {
     }
 }
 
+/// Composable, object-safe service container for `nyar-server`.
+/// Allows Cloud/EE distributions to swap individual seams (`search`, `bus`, `triage`, etc.)
+/// without altering router signatures or forking core handlers.
 #[derive(Clone)]
-struct AppState<S, T> {
-    pipeline: Arc<Pipeline<S, T>>,
-    bus: EventBus,
-    default_workspace_id: EntityId,
+pub struct ServerServices {
+    pub workspaces: Arc<dyn WorkspaceStore>,
+    pub chat: Arc<dyn ChatStore>,
+    pub cards: Arc<dyn CardStore>,
+    pub events: Arc<dyn EventLogStore>,
+    pub search: Arc<dyn SearchStore>,
+    pub bus: Arc<dyn EventBus>,
+    pub triage: Arc<dyn TriageHook>,
+}
+
+impl ServerServices {
+    pub fn from_store<S>(store: Arc<S>) -> Self
+    where
+        S: WorkspaceStore + ChatStore + CardStore + EventLogStore + SearchStore + 'static,
+    {
+        Self {
+            workspaces: store.clone(),
+            chat: store.clone(),
+            cards: store.clone(),
+            events: store.clone(),
+            search: store,
+            bus: Arc::new(InMemoryEventBus::default()),
+            triage: Arc::new(DefaultTriageHook),
+        }
+    }
+
+    pub fn with_triage(mut self, triage: Arc<dyn TriageHook>) -> Self {
+        self.triage = triage;
+        self
+    }
+
+    pub fn with_bus(mut self, bus: Arc<dyn EventBus>) -> Self {
+        self.bus = bus;
+        self
+    }
+
+    pub fn with_search(mut self, search: Arc<dyn SearchStore>) -> Self {
+        self.search = search;
+        self
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    services: ServerServices,
+    pipeline: Arc<Pipeline>,
 }
 
 #[derive(Serialize)]
@@ -51,38 +102,45 @@ struct ListMessagesQuery {
     limit: usize,
 }
 
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
 fn default_limit() -> usize {
     50
 }
 
-/// Builds the Axum router. Designed as a library entrypoint so Cloud/EE
-/// distributions can inject custom stores, auth, and LLM triage hooks.
-pub fn router<S, T>(pipeline: Pipeline<S, T>, default_workspace_id: EntityId) -> Router
-where
-    S: CardStore + ChatStore + Clone + 'static,
-    T: TriageHook + Clone + 'static,
-{
-    let state = AppState {
-        pipeline: Arc::new(pipeline),
-        bus: EventBus::default(),
-        default_workspace_id,
-    };
+/// Builds the Axum router from an object-safe `ServerServices` container.
+pub fn router(services: ServerServices) -> Router {
+    let pipeline = Arc::new(Pipeline::with_triage(
+        services.cards.clone(),
+        services.triage.clone(),
+    ));
+    let state = AppState { services, pipeline };
 
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/v1/gateway", get(ws_gateway::<S, T>))
+        .route("/v1/gateway", get(ws_gateway))
         .route(
-            "/v1/channels",
-            get(list_channels::<S, T>).post(create_channel::<S, T>),
+            "/v1/workspaces",
+            get(list_workspaces).post(create_workspace),
         )
         .route(
-            "/v1/channels/{channel_id}/messages",
-            get(list_messages::<S, T>).post(send_message::<S, T>),
+            "/v1/workspaces/{workspace_id}/channels",
+            get(list_channels).post(create_channel),
         )
         .route(
-            "/v1/cards",
-            get(list_cards::<S, T>).post(upsert_card::<S, T>),
+            "/v1/workspaces/{workspace_id}/channels/{channel_id}/messages",
+            get(list_messages).post(send_message),
         )
+        .route(
+            "/v1/workspaces/{workspace_id}/cards",
+            get(list_cards).post(upsert_card),
+        )
+        .route("/v1/workspaces/{workspace_id}/search", get(search_messages))
         .with_state(state)
 }
 
@@ -90,153 +148,200 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-async fn ws_gateway<S, T>(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState<S, T>>,
-) -> impl IntoResponse
-where
-    S: CardStore + ChatStore + 'static,
-    T: TriageHook + 'static,
-{
-    let bus = state.bus.clone();
-    ws.on_upgrade(move |socket| gateway::handle_socket(socket, bus))
+async fn ws_gateway(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    let bus = state.services.bus.clone();
+    let events = state.services.events.clone();
+    ws.on_upgrade(move |socket| gateway::handle_socket(socket, bus, events))
 }
 
-async fn list_channels<S, T>(
-    State(state): State<AppState<S, T>>,
-) -> Result<Json<Vec<Channel>>, StatusCode>
-where
-    S: CardStore + ChatStore + 'static,
-    T: TriageHook + 'static,
-{
+async fn list_workspaces(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Workspace>>, StatusCode> {
     state
-        .pipeline
-        .store()
-        .list_channels()
+        .services
+        .workspaces
+        .list_workspaces()
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-async fn create_channel<S, T>(
-    State(state): State<AppState<S, T>>,
+async fn create_workspace(
+    State(state): State<AppState>,
+    Json(req): Json<CreateWorkspaceRequest>,
+) -> Result<(StatusCode, Json<Workspace>), StatusCode> {
+    let ws = Workspace {
+        id: EntityId::now(),
+        slug: req.slug,
+        name: req.name,
+        created_at: Utc::now(),
+    };
+    state
+        .services
+        .workspaces
+        .create_workspace(ws)
+        .await
+        .map(|w| (StatusCode::CREATED, Json(w)))
+        .map_err(|err| match err {
+            DbError::Conflict(_) => StatusCode::CONFLICT,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        })
+}
+
+async fn list_channels(
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Channel>>, StatusCode> {
+    state
+        .services
+        .chat
+        .list_channels(EntityId::from_uuid(workspace_id))
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn create_channel(
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
     Json(req): Json<CreateChannelRequest>,
-) -> Result<(StatusCode, Json<Channel>), StatusCode>
-where
-    S: CardStore + ChatStore + 'static,
-    T: TriageHook + 'static,
-{
+) -> Result<(StatusCode, Json<Channel>), StatusCode> {
     let channel = Channel {
         id: EntityId::now(),
-        workspace_id: state.default_workspace_id,
+        workspace_id: EntityId::from_uuid(workspace_id),
         name: req.name,
         kind: req.kind,
         encrypted: req.encrypted,
         created_at: Utc::now(),
     };
-    let created = state
-        .pipeline
-        .store()
+    state
+        .services
+        .chat
         .create_channel(channel)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    Ok((StatusCode::CREATED, Json(created)))
+        .map(|ch| (StatusCode::CREATED, Json(ch)))
+        .map_err(|err| match err {
+            DbError::Conflict(_) => StatusCode::CONFLICT,
+            DbError::NotFound(_) => StatusCode::NOT_FOUND,
+            DbError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        })
 }
 
-async fn list_messages<S, T>(
-    State(state): State<AppState<S, T>>,
-    Path(channel_id): Path<Uuid>,
+async fn list_messages(
+    Path((workspace_id, channel_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<ListMessagesQuery>,
-) -> Result<Json<Vec<Message>>, StatusCode>
-where
-    S: CardStore + ChatStore + 'static,
-    T: TriageHook + 'static,
-{
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Message>>, StatusCode> {
     state
-        .pipeline
-        .store()
-        .list_messages(EntityId::from_uuid(channel_id), query.limit)
+        .services
+        .chat
+        .list_messages(
+            EntityId::from_uuid(workspace_id),
+            EntityId::from_uuid(channel_id),
+            query.limit.clamp(1, 200),
+        )
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-async fn send_message<S, T>(
-    State(state): State<AppState<S, T>>,
-    Path(channel_id): Path<Uuid>,
+async fn send_message(
+    Path((workspace_id, channel_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
     Json(req): Json<SendMessageRequest>,
-) -> Result<(StatusCode, Json<Message>), StatusCode>
-where
-    S: CardStore + ChatStore + 'static,
-    T: TriageHook + 'static,
-{
-    let message = Message {
+) -> Result<(StatusCode, Json<Message>), StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let msg = Message {
         id: EntityId::now(),
+        workspace_id: ws_id,
         channel_id: EntityId::from_uuid(channel_id),
         thread_id: req.thread_id,
         author: req.author,
-        body: req.body,
+        content: req.content,
+        client_nonce: req.client_nonce,
         created_at: Utc::now(),
     };
-
     let saved = state
-        .pipeline
-        .store()
-        .append_message(message)
+        .services
+        .chat
+        .append_message(msg)
         .await
         .map_err(|err| match err {
             DbError::NotFound(_) => StatusCode::NOT_FOUND,
+            DbError::Conflict(_) => StatusCode::CONFLICT,
             DbError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         })?;
 
-    state
-        .bus
-        .publish(GatewayEvent::MessageCreated {
-            message: saved.clone(),
-        })
-        .await;
+    let payload = GatewayEvent::MessageCreated {
+        message: saved.clone(),
+    };
+    if let Ok(payload_json) = serde_json::to_string(&payload)
+        && let Ok(rec) = state
+            .services
+            .events
+            .append_workspace_event(ws_id, "message_created", payload_json)
+            .await
+    {
+        state
+            .services
+            .bus
+            .publish(SequencedEvent {
+                workspace_id: ws_id,
+                seq: rec.seq,
+                payload,
+            })
+            .await;
+    }
 
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
-async fn list_cards<S, T>(
-    State(state): State<AppState<S, T>>,
-) -> Result<Json<Vec<LiveCard>>, StatusCode>
-where
-    S: CardStore + ChatStore + 'static,
-    T: TriageHook + 'static,
-{
+async fn list_cards(
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<LiveCard>>, StatusCode> {
     state
-        .pipeline
-        .store()
-        .list_cards()
+        .services
+        .cards
+        .list_cards(EntityId::from_uuid(workspace_id))
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-async fn upsert_card<S, T>(
-    State(state): State<AppState<S, T>>,
+async fn upsert_card(
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
     Json(req): Json<UpsertCardRequest>,
-) -> Result<Json<UpsertCardResponse>, StatusCode>
-where
-    S: CardStore + ChatStore + 'static,
-    T: TriageHook + 'static,
-{
+) -> Result<Json<UpsertCardResponse>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
     let (card, decision) = state
         .pipeline
-        .upsert_card(req)
+        .upsert_card(ws_id, req)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    state
-        .bus
-        .publish(GatewayEvent::CardUpserted {
-            card: card.clone(),
-            attention: decision.attention,
-        })
-        .await;
+    let payload = GatewayEvent::CardUpserted {
+        card: card.clone(),
+        attention: decision.attention,
+    };
+    if let Ok(payload_json) = serde_json::to_string(&payload)
+        && let Ok(rec) = state
+            .services
+            .events
+            .append_workspace_event(ws_id, "card_upserted", payload_json)
+            .await
+    {
+        state
+            .services
+            .bus
+            .publish(SequencedEvent {
+                workspace_id: ws_id,
+                seq: rec.seq,
+                payload,
+            })
+            .await;
+    }
 
     Ok(Json(UpsertCardResponse {
         card,
@@ -244,16 +349,46 @@ where
     }))
 }
 
-pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
-    let store = if std::env::var("NYAR_DEMO").as_deref() == Ok("1") {
-        InMemoryStore::with_demo_data()
-    } else {
-        InMemoryStore::default()
-    };
-    let workspace_id = store.default_workspace_id();
-    let pipeline = Pipeline::with_triage(store, DefaultTriageHook);
-    let app = router(pipeline, workspace_id);
+async fn search_messages(
+    Path(workspace_id): Path<Uuid>,
+    Query(query): Query<SearchQuery>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SearchHit>>, StatusCode> {
+    state
+        .services
+        .search
+        .search_messages(
+            EntityId::from_uuid(workspace_id),
+            &query.q,
+            query.limit.clamp(1, 100),
+        )
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
 
+pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
+    let services = if std::env::var("NYAR_DEMO").is_ok_and(|v| v == "1" || v == "true") {
+        let store = Arc::new(InMemoryStore::with_demo_data());
+        tracing::info!("loaded in-memory demo dataset (NYAR_DEMO=1)");
+        ServerServices::from_store(store)
+    } else {
+        let db_url = std::env::var("NYAR_DB_URL")
+            .unwrap_or_else(|_| "sqlite://nyar.db?mode=rwc".to_string());
+        let store = Arc::new(
+            SqliteStore::connect(&db_url)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?,
+        );
+        let ws_id = store
+            .ensure_default_workspace()
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        tracing::info!(%db_url, %ws_id, "connected SQLite store");
+        ServerServices::from_store(store)
+    };
+
+    let app = router(services);
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "nyar-server listening");
     axum::serve(listener, app).await
@@ -262,64 +397,134 @@ pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
+    use nyar_core::{ActorRef, AttentionLevel, CardStatus, MessageContent};
+    use nyar_protocol::{ClientFrame, GatewayEvent, ServerFrame};
     use tokio_tungstenite::connect_async;
 
     use super::*;
 
     #[tokio::test]
     async fn chat_and_live_card_stream_over_gateway() {
-        let store = InMemoryStore::default();
-        let workspace_id = store.default_workspace_id();
-        let channels = store.list_channels().await.unwrap();
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let workspace_id = store.ensure_default_workspace().await.unwrap();
+        let channels = store.list_channels(workspace_id).await.unwrap();
         let general_id = channels[0].id;
 
-        let app = router(
-            Pipeline::with_triage(store, DefaultTriageHook),
-            workspace_id,
-        );
+        let app = router(ServerServices::from_store(store));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let ws_url = format!("ws://{addr}/v1/gateway");
-        let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+        let (mut ws, _) = connect_async(format!("ws://{addr}/v1/gateway"))
+            .await
+            .expect("connect gateway");
 
-        // First frame should be Ready.
         let ready_text = ws.next().await.unwrap().unwrap().into_text().unwrap();
-        let ready: nyar_protocol::ServerFrame = serde_json::from_str(&ready_text).unwrap();
-        assert!(matches!(ready, nyar_protocol::ServerFrame::Ready { .. }));
+        let ready: ServerFrame = serde_json::from_str(&ready_text).unwrap();
+        assert!(matches!(ready, ServerFrame::Ready { .. }));
 
-        // Post a chat message via HTTP.
         let http = reqwest::Client::new();
-        let msg_url = format!("http://{addr}/v1/channels/{general_id}/messages");
+
+        // Send a message with client_nonce
         let resp = http
-            .post(&msg_url)
+            .post(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/channels/{general_id}/messages"
+            ))
             .json(&SendMessageRequest {
-                author: "alice".into(),
-                body: "hello nyar!".into(),
+                author: ActorRef::ephemeral_user("alice"),
+                content: MessageContent::plaintext("deploying payments v1.42"),
                 thread_id: None,
+                client_nonce: Some("nonce-42".into()),
             })
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);
 
-        // Expect MessageCreated over Gateway WS.
-        let ev_text = ws.next().await.unwrap().unwrap().into_text().unwrap();
-        let frame: nyar_protocol::ServerFrame = serde_json::from_str(&ev_text).unwrap();
-        match frame {
-            nyar_protocol::ServerFrame::Event {
-                seq,
-                payload: GatewayEvent::MessageCreated { message },
-            } => {
-                assert_eq!(seq, 1);
-                assert_eq!(message.author, "alice");
-                assert_eq!(message.body, "hello nyar!");
+        let msg_text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let msg_frame: ServerFrame = serde_json::from_str(&msg_text).unwrap();
+        assert!(matches!(
+            msg_frame,
+            ServerFrame::Event {
+                seq: 1,
+                payload: GatewayEvent::MessageCreated { .. },
+                ..
             }
-            other => panic!("unexpected frame: {other:?}"),
-        }
+        ));
+
+        // Upsert a failed LiveCard -> WakeUp attention
+        let resp = http
+            .post(format!("http://{addr}/v1/workspaces/{workspace_id}/cards"))
+            .json(&UpsertCardRequest {
+                entity_key: "deploy:payments:v1.42".into(),
+                channel_id: general_id,
+                title: "Payments v1.42".into(),
+                status: CardStatus::Failed,
+                phases: vec![],
+                metrics: vec![],
+                actions: vec![],
+                pinned: true,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let card_text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let card_frame: ServerFrame = serde_json::from_str(&card_text).unwrap();
+        assert!(matches!(
+            card_frame,
+            ServerFrame::Event {
+                seq: 2,
+                payload: GatewayEvent::CardUpserted {
+                    attention: AttentionLevel::WakeUp,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Verify FTS search endpoint works end-to-end
+        let hits: Vec<SearchHit> = http
+            .get(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/search?q=payments"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        // Verify Gateway RESUME replays events from SQLite event_log
+        let (mut ws2, _) = connect_async(format!("ws://{addr}/v1/gateway"))
+            .await
+            .expect("connect gateway 2");
+        let _ = ws2.next().await.unwrap().unwrap(); // Ready
+        use futures_util::SinkExt;
+        ws2.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&ClientFrame::Resume {
+                session_id: "s1".into(),
+                workspace_id: Some(workspace_id),
+                last_seq: 1,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let replayed_text = ws2.next().await.unwrap().unwrap().into_text().unwrap();
+        let replayed: ServerFrame = serde_json::from_str(&replayed_text).unwrap();
+        assert!(matches!(
+            replayed,
+            ServerFrame::Event {
+                seq: 2,
+                payload: GatewayEvent::CardUpserted { .. },
+                ..
+            }
+        ));
     }
 }

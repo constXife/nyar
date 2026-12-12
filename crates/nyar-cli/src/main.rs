@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 use nyar_client::NyarClient;
-use nyar_core::{CardMetric, CardPhase, CardStatus, ChannelKind, EntityId, PhaseState};
+use nyar_core::{
+    ActorRef, CardMetric, CardPhase, CardStatus, ChannelKind, EntityId, MessageContent, PhaseState,
+};
 use nyar_protocol::{CreateChannelRequest, SendMessageRequest, UpsertCardRequest};
 
 #[derive(Debug, Parser)]
@@ -9,6 +11,10 @@ struct Cli {
     /// Base URL of nyar-server.
     #[arg(long, default_value = "http://127.0.0.1:8080", global = true)]
     server: String,
+
+    /// Workspace slug (defaults to the first workspace on the server).
+    #[arg(long, global = true)]
+    workspace: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -48,6 +54,12 @@ enum Commands {
         #[arg(long, default_value = "Payments v1.42 Canary")]
         title: String,
     },
+    /// Search plaintext messages in a workspace.
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[tokio::main]
@@ -57,6 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Commands::ChannelCreate { name, kind } => {
+            let ws_id = resolve_workspace(&client, cli.workspace.as_deref()).await?;
             let kind = match kind.as_str() {
                 "text" => ChannelKind::Text,
                 "forum" => ChannelKind::Forum,
@@ -64,11 +77,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 other => return Err(format!("unknown channel kind: {other}").into()),
             };
             let ch = client
-                .create_channel(CreateChannelRequest {
-                    name,
-                    kind,
-                    encrypted: false,
-                })
+                .create_channel(
+                    ws_id,
+                    CreateChannelRequest {
+                        name,
+                        kind,
+                        encrypted: false,
+                    },
+                )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&ch)?);
         }
@@ -77,14 +93,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             author,
             body,
         } => {
-            let ch = resolve_channel(&client, &channel).await?;
+            let ws_id = resolve_workspace(&client, cli.workspace.as_deref()).await?;
+            let ch = resolve_channel(&client, ws_id, &channel).await?;
             let msg = client
                 .send_message(
+                    ws_id,
                     ch.id,
                     SendMessageRequest {
-                        author,
-                        body,
+                        author: ActorRef::ephemeral_user(author),
+                        content: MessageContent::plaintext(body),
                         thread_id: None,
+                        client_nonce: None,
                     },
                 )
                 .await?;
@@ -96,26 +115,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             status,
             channel,
         } => {
-            let ch = resolve_channel(&client, &channel).await?;
+            let ws_id = resolve_workspace(&client, cli.workspace.as_deref()).await?;
+            let ch = resolve_channel(&client, ws_id, &channel).await?;
             let status = parse_status(&status)?;
             let req = sample_card(ch.id, key, title, status);
-            let resp = client.upsert_card(req).await?;
+            let resp = client.upsert_card(ws_id, req).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::CardSample { key, title } => {
             let req = sample_card(EntityId::now(), key, title, CardStatus::Running);
             println!("{}", serde_json::to_string_pretty(&req)?);
         }
+        Commands::Search { query, limit } => {
+            let ws_id = resolve_workspace(&client, cli.workspace.as_deref()).await?;
+            let hits = client.search_messages(ws_id, &query, limit).await?;
+            println!("{}", serde_json::to_string_pretty(&hits)?);
+        }
     }
 
     Ok(())
 }
 
+async fn resolve_workspace(
+    client: &NyarClient,
+    slug: Option<&str>,
+) -> Result<EntityId, Box<dyn std::error::Error>> {
+    let workspaces = client.list_workspaces().await?;
+    let ws = match slug {
+        Some(target) => workspaces
+            .into_iter()
+            .find(|w| w.slug == target)
+            .ok_or_else(|| format!("workspace '{target}' not found"))?,
+        None => workspaces
+            .into_iter()
+            .next()
+            .ok_or("no workspaces found on server")?,
+    };
+    Ok(ws.id)
+}
+
 async fn resolve_channel(
     client: &NyarClient,
+    workspace_id: EntityId,
     name: &str,
 ) -> Result<nyar_core::Channel, Box<dyn std::error::Error>> {
-    let channels = client.list_channels().await?;
+    let channels = client.list_channels(workspace_id).await?;
     channels
         .into_iter()
         .find(|c| c.name == name)

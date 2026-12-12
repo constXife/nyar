@@ -5,21 +5,34 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientFrame {
-    Hello { token: String },
-    Resume { session_id: String, last_seq: u64 },
+    Hello {
+        token: String,
+    },
+    Resume {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<EntityId>,
+        last_seq: u64,
+    },
     Ping,
 }
 
 /// Frames sent from the Gateway WebSocket to client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerFrame {
     Ready {
         session_id: String,
     },
     Event {
+        workspace_id: EntityId,
         seq: u64,
         payload: GatewayEvent,
+    },
+    ResyncRequired {
+        workspace_id: EntityId,
+        reason: String,
     },
     /// Native token streaming for LLM bots without spamming message updates.
     StreamDelta {

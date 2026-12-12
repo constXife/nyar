@@ -20,7 +20,7 @@ use cosmic::widget;
 use cosmic::{Element, executor};
 use futures_util::SinkExt;
 use nyar_client::{GatewayUpdate, NyarClient};
-use nyar_core::EntityId;
+use nyar_core::{ActorRef, EntityId, MessageContent};
 use nyar_protocol::SendMessageRequest;
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
@@ -139,12 +139,19 @@ impl cosmic::Application for App {
         let bootstrap_client = client.clone();
         let bootstrap_task = Task::perform(
             async move {
+                let workspaces = bootstrap_client
+                    .list_workspaces()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let Some(ws) = workspaces.first() else {
+                    return Err("no workspaces on server".to_string());
+                };
                 let channels = bootstrap_client
-                    .list_channels()
+                    .list_channels(ws.id)
                     .await
                     .map_err(|e| e.to_string())?;
                 let cards = bootstrap_client
-                    .list_cards()
+                    .list_cards(ws.id)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok::<_, String>((channels, cards))
@@ -418,9 +425,11 @@ impl cosmic::Application for App {
             }
             Message::SendMessage => {
                 let body = self.draft_text().trim().to_string();
-                let Some(channel_id) = self.state.active_channel_id else {
+                let Some(channel) = self.state.active_channel() else {
                     return Task::none();
                 };
+                let workspace_id = channel.workspace_id;
+                let channel_id = channel.id;
                 if body.is_empty() {
                     return Task::none();
                 }
@@ -433,11 +442,13 @@ impl cosmic::Application for App {
                     async move {
                         client
                             .send_message(
+                                workspace_id,
                                 channel_id,
                                 SendMessageRequest {
-                                    author,
-                                    body,
+                                    author: ActorRef::ephemeral_user(author),
+                                    content: MessageContent::plaintext(body),
                                     thread_id: None,
+                                    client_nonce: Some(EntityId::now().to_string()),
                                 },
                             )
                             .await
@@ -463,6 +474,9 @@ impl cosmic::Application for App {
                 }
                 GatewayUpdate::Event(event) => {
                     self.state.apply_gateway_event(event);
+                }
+                GatewayUpdate::ResyncRequired { reason, .. } => {
+                    self.last_error = Some(format!("Resync required: {reason}"));
                 }
             },
             Message::CaptureScreenshot => {
@@ -527,11 +541,20 @@ impl App {
     }
 
     fn fetch_messages_task(&self, channel_id: EntityId) -> Task<Message> {
+        let Some(workspace_id) = self
+            .state
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| c.workspace_id)
+        else {
+            return Task::none();
+        };
         let client = self.client.clone();
         Task::perform(
             async move {
                 client
-                    .list_messages(channel_id, 100)
+                    .list_messages(workspace_id, channel_id, 100)
                     .await
                     .map(|messages| (channel_id, messages))
                     .map_err(|e| e.to_string())

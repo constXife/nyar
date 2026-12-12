@@ -58,11 +58,14 @@ pub struct CardAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveCard {
     pub id: EntityId,
-    /// Idempotent business key, e.g. `deploy:payments:v1.42` or `icm:INC-402`.
+    pub workspace_id: EntityId,
+    /// Idempotent business key scoped per workspace, e.g. `deploy:payments:v1.42` or `icm:INC-402`.
     pub entity_key: String,
     pub channel_id: EntityId,
     pub title: String,
     pub status: CardStatus,
+    /// Monotonic version incremented on every upsert (used for CAS on card actions).
+    pub version: u64,
     #[serde(default)]
     pub phases: Vec<CardPhase>,
     #[serde(default)]

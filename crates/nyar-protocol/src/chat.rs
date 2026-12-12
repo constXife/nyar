@@ -1,5 +1,11 @@
-use nyar_core::{ChannelKind, EntityId};
+use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent};
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    pub slug: String,
+    pub name: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateChannelRequest {
@@ -16,8 +22,10 @@ fn default_channel_kind() -> ChannelKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessageRequest {
-    pub author: String,
-    pub body: String,
+    pub author: ActorRef,
+    pub content: MessageContent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_nonce: Option<String>,
 }

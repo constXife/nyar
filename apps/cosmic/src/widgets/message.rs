@@ -19,8 +19,13 @@ pub fn view_message_row<'a>(
     reactions: &'a [(String, u32)],
 ) -> Element<'a, Message> {
     let is_menu_open = menu_anchor.is_some();
-    let initial = msg
-        .author
+    let author_name = msg.author.display_name().to_string();
+    let body_text = msg
+        .content
+        .as_plaintext()
+        .unwrap_or("[encrypted message]")
+        .to_string();
+    let initial = author_name
         .chars()
         .next()
         .unwrap_or('?')
@@ -49,8 +54,8 @@ pub fn view_message_row<'a>(
     let msg_id = msg.id;
 
     let mut header_row = widget::row::with_children(vec![
-        widget::button::link(msg.author.clone())
-            .on_press(Message::OpenProfile(msg.author.clone()))
+        widget::button::link(author_name.clone())
+            .on_press(Message::OpenProfile(author_name))
             .into(),
         muted_caption(&msg.created_at.format("%H:%M").to_string()),
         widget::space::horizontal().into(),
@@ -98,7 +103,7 @@ pub fn view_message_row<'a>(
                         emoji: "✅".into(),
                     },
                 ),
-                quick_emoji_btn("↩", Message::OpenMessageThread(msg.body.clone())),
+                quick_emoji_btn("↩", Message::OpenMessageThread(body_text.clone())),
                 more_btn,
             ])
             .spacing(4)
@@ -120,7 +125,7 @@ pub fn view_message_row<'a>(
         .spacing(6)
         .width(Length::Fill)
         .push(header_slot)
-        .push(widget::text::body(&msg.body).size(16));
+        .push(widget::text::body(body_text.clone()).size(16));
 
     if !reactions.is_empty() || show_demo_thread {
         let mut meta_items: Vec<Element<'a, Message>> = reactions
@@ -142,7 +147,7 @@ pub fn view_message_row<'a>(
         if show_demo_thread {
             meta_items.push(
                 widget::button::link("2 replies →")
-                    .on_press(Message::OpenMessageThread(msg.body.clone()))
+                    .on_press(Message::OpenMessageThread(body_text))
                     .into(),
             );
         }
@@ -211,10 +216,15 @@ fn view_message_context_menu(msg: &ChatMessage) -> Element<'_, Message> {
         Message::CardActionClicked("Open full reaction picker".into()),
     ));
 
+    let body_text = msg
+        .content
+        .as_plaintext()
+        .unwrap_or("[encrypted message]")
+        .to_string();
     let menu_col = widget::column::with_children(vec![
         widget::container(emoji_strip).padding([2, 2]).into(),
         h_hairline(),
-        context_menu_item("↩", "Reply", false, Message::OpenMessageThread(msg.body.clone())),
+        context_menu_item("↩", "Reply", false, Message::OpenMessageThread(body_text)),
         context_menu_item(
             "◉",
             "Live Card",
