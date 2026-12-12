@@ -1,0 +1,122 @@
+[tools]
+rust = "stable"
+
+[tasks.fmt]
+description = "Format Rust workspace"
+run = "cargo fmt --all"
+
+[tasks.lint]
+description = "Run clippy across workspace"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run workspace tests"
+run = "cargo test --workspace"
+
+[tasks.check]
+description = "Run formatting, lint and tests"
+depends = ["fmt", "lint", "test"]
+
+[tasks.server]
+description = "Run nyar-server"
+run = "cargo run -p nyar-server"
+
+[tasks.cosmic]
+description = "Run native COSMIC client"
+run = "cargo run --manifest-path apps/cosmic/Cargo.toml"
+
+[tasks.dev]
+description = "Start nyar-server (with demo channels/cards) and launch COSMIC client together"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+NYAR_DEMO=1 cargo run -p nyar-server &
+SERVER_PID=$!
+trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do
+  if curl -sf http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+cargo run --manifest-path apps/cosmic/Cargo.toml
+"""
+
+[tasks.demo-card]
+description = "Push a running Canary deploy LiveCard to #general"
+run = 'cargo run -p nyar-cli -- card-upsert --key deploy:payments:v1.42 --title "Payments v1.42 Canary" --status running'
+
+[tasks.demo-fail]
+description = "Mark the demo LiveCard as failed (triggers WakeUp attention)"
+run = 'cargo run -p nyar-cli -- card-upsert --key deploy:payments:v1.42 --title "Payments v1.42 Canary" --status failed'
+
+[tasks.demo-ok]
+description = "Mark the demo LiveCard as succeeded"
+run = 'cargo run -p nyar-cli -- card-upsert --key deploy:payments:v1.42 --title "Payments v1.42 Canary" --status succeeded'
+
+[tasks.ui-snapshot]
+description = "Headless end-to-end UI snapshot of nyar-cosmic into target/ui-snapshot.png"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+
+OUT="${1:-target/ui-snapshot.png}"
+PORT=18080
+SERVER_URL="http://127.0.0.1:${PORT}"
+SOCK="nyar-headless-$$"
+XDG_DIR="$(mktemp -d)"
+
+cleanup() {
+  kill "${WESTON_PID:-}" "${SERVER_PID:-}" 2>/dev/null || true
+  rm -rf "$XDG_DIR"
+}
+trap cleanup EXIT
+
+NYAR_BIND="127.0.0.1:${PORT}" cargo run -p nyar-server &
+SERVER_PID=$!
+
+for _ in $(seq 1 60); do
+  if curl -sf "${SERVER_URL}/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+
+# Seed realistic channels, messages, and LiveCards.
+cargo run -p nyar-cli -- --server "$SERVER_URL" channel-create ops-alerts
+cargo run -p nyar-cli -- --server "$SERVER_URL" send --channel general --author alice "Starting payments v1.42 canary rollout now."
+cargo run -p nyar-cli -- --server "$SERVER_URL" send --channel general --author bob "Watching Grafana latency & error rate."
+cargo run -p nyar-cli -- --server "$SERVER_URL" card-upsert --channel general --key deploy:payments:v1.42 --title "Payments v1.42 Canary" --status running
+cargo run -p nyar-cli -- --server "$SERVER_URL" card-upsert --channel general --key icm:INC-402 --title "Checkout 5xx spike (eu-west)" --status failed
+
+# Start isolated headless Wayland compositor.
+XDG_RUNTIME_DIR="$XDG_DIR" weston --backend=headless --socket="$SOCK" --width=1280 --height=800 >/dev/null 2>&1 &
+WESTON_PID=$!
+for _ in $(seq 1 50); do
+  if [ -S "${XDG_DIR}/${SOCK}" ]; then
+    break
+  fi
+  sleep 0.1
+done
+
+XDG_RUNTIME_DIR="$XDG_DIR" \
+WAYLAND_DISPLAY="$SOCK" \
+ICED_BACKEND=tiny-skia \
+NYAR_SERVER="$SERVER_URL" \
+NYAR_USER="alice" \
+NYAR_SCREENSHOT="$OUT" \
+  cargo run --manifest-path apps/cosmic/Cargo.toml
+
+echo "Saved UI snapshot to ${OUT}"
+"""
+
+[tasks.install-icon]
+description = "Install nyar icon and .desktop entry into ~/.local/share for COSMIC dock"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p ~/.local/share/icons/hicolor/256x256/apps ~/.local/share/applications
+cp assets/icons/io.nyar.Cosmic.png ~/.local/share/icons/hicolor/256x256/apps/io.nyar.Cosmic.png
+cp apps/cosmic/data/io.nyar.Cosmic.desktop ~/.local/share/applications/io.nyar.Cosmic.desktop
+echo "Installed io.nyar.Cosmic icon & desktop entry"
+"""
