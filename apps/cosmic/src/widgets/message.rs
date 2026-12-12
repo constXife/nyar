@@ -113,7 +113,7 @@ pub fn view_message_row<'a>(
             .spacing(4)
             .align_y(Alignment::Center),
         )
-        .padding([3, 5])
+        .padding([2, 4])
         .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md));
 
         header_row = header_row.push(quick_bar);
@@ -122,7 +122,7 @@ pub fn view_message_row<'a>(
     // Constant height prevents any vertical jump when hover toolbar appears.
     let header_slot = widget::container(header_row)
         .width(Length::Fill)
-        .height(Length::Fixed(24.0))
+        .height(Length::Fixed(34.0))
         .align_y(Alignment::Center);
 
     let mut content = widget::column::with_capacity(5)

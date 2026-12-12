@@ -237,8 +237,8 @@ pub fn composer_svg_btn<'a>(svg: &'static [u8], on_press: Message) -> Element<'a
 }
 
 pub fn quick_emoji_btn<'a>(label: &str, on_press: Message) -> Element<'a, Message> {
-    let content = widget::container(widget::text::body(label.to_string()).size(16))
-        .padding([4, 8])
+    let content = widget::container(widget::text::body(label.to_string()).size(15))
+        .padding([2, 7])
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .style(|theme: &cosmic::Theme| {
