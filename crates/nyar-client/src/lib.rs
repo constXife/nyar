@@ -34,6 +34,14 @@ impl ClientError {
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, Self::Http(err) if err.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS))
     }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Http(err) if err.status() == Some(reqwest::StatusCode::CONFLICT))
+    }
+
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, Self::Http(err) if err.status() == Some(reqwest::StatusCode::FORBIDDEN))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

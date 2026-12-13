@@ -1,4 +1,4 @@
-use nyar_core::{AttentionLevel, EntityId, LiveCard, Message, WorkspaceMemberInfo};
+use nyar_core::{AttentionLevel, Channel, EntityId, LiveCard, Message, WorkspaceMemberInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::CardActionCallback;
@@ -73,6 +73,9 @@ pub enum GatewayEvent {
         workspace_id: EntityId,
         channel_id: EntityId,
         message_id: EntityId,
+    },
+    ChannelCreated {
+        channel: Channel,
     },
     ChannelDeleted {
         workspace_id: EntityId,

@@ -1671,18 +1671,40 @@ async fn create_channel(
         encrypted: req.encrypted,
         created_at: Utc::now(),
     };
-    state
+    let created = state
         .services
         .chat
         .create_channel(channel)
         .await
-        .map(|ch| (StatusCode::CREATED, Json(ch)))
         .map_err(|err| match err {
             DbError::Conflict(_) => StatusCode::CONFLICT,
             DbError::NotFound(_) => StatusCode::NOT_FOUND,
             DbError::InvalidQuery(_) => StatusCode::BAD_REQUEST,
             DbError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        })
+        })?;
+
+    let payload = GatewayEvent::ChannelCreated {
+        channel: created.clone(),
+    };
+    if let Ok(payload_json) = serde_json::to_string(&payload)
+        && let Ok(rec) = state
+            .services
+            .events
+            .append_workspace_event(ws_id, "channel_created", payload_json)
+            .await
+    {
+        state
+            .services
+            .bus
+            .publish(SequencedEvent {
+                workspace_id: ws_id,
+                seq: rec.seq,
+                payload,
+            })
+            .await;
+    }
+
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn delete_channel(
@@ -2889,6 +2911,57 @@ mod tests {
 
     use super::*;
     use crate::auth::StaticTokenAuthProvider;
+
+    #[tokio::test]
+    async fn channel_created_streams_over_gateway() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let workspace_id = store.ensure_default_workspace().await.unwrap();
+
+        let app = router(ServerServices::from_store(store));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/v1/gateway"))
+            .await
+            .expect("connect gateway");
+
+        let ready_text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let ready: ServerFrame = serde_json::from_str(&ready_text).unwrap();
+        assert!(matches!(ready, ServerFrame::Ready { .. }));
+
+        let http = reqwest::Client::new();
+        let resp = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/channels"
+            ))
+            .json(&CreateChannelRequest {
+                name: "release-notes".into(),
+                kind: nyar_core::ChannelKind::Text,
+                encrypted: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let created: Channel = resp.json().await.unwrap();
+
+        let ev_text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let ev_frame: ServerFrame = serde_json::from_str(&ev_text).unwrap();
+        match ev_frame {
+            ServerFrame::Event {
+                payload: GatewayEvent::ChannelCreated { channel },
+                ..
+            } => {
+                assert_eq!(channel.id, created.id);
+                assert_eq!(channel.name, "release-notes");
+                assert_eq!(channel.workspace_id, workspace_id);
+            }
+            other => panic!("expected ChannelCreated event, got {other:?}"),
+        }
+    }
 
     #[tokio::test]
     async fn chat_and_live_card_stream_over_gateway() {

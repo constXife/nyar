@@ -204,6 +204,13 @@ pub enum KeyShortcut {
 }
 
 #[derive(Debug, Clone)]
+pub enum CreateChannelFailure {
+    Duplicate(String),
+    Forbidden,
+    Other(String),
+}
+
+#[derive(Debug, Clone)]
 #[allow(clippy::enum_variant_names)]
 pub enum Message {
     AuthRequired,
@@ -249,10 +256,14 @@ pub enum Message {
     ReactionsLoaded {
         reactions: Vec<ReactionSummary>,
     },
+    ToggleChannelsSection,
+    TogglePaymentsSection,
     ToggleCreateChannel,
+    OpenCreateChannel,
+    CancelCreateChannel,
     NewChannelNameChanged(String),
     SubmitCreateChannel,
-    ChannelCreated(Result<Channel, String>),
+    ChannelCreated(Result<Channel, CreateChannelFailure>),
     ToggleCreateWorkspace,
     NewWorkspaceNameChanged(String),
     SubmitCreateWorkspace,

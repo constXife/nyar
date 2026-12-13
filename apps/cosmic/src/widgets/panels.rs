@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
 use cosmic::Element;
+use cosmic::iced::widget::scrollable;
 use cosmic::iced::{Alignment, Background, Border, Color, Length};
 use cosmic::widget;
 use nyar_client::WorkspaceMemberInfo;
-use nyar_core::{CardStatus, ChannelKind};
+use nyar_core::{CardStatus, ChannelKind, EntityId};
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
 use crate::message::{CenterView, Message, PresenceStatus, RailTab, RightView, WorkspaceProfile};
@@ -360,17 +361,36 @@ fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message>
     popup_card(col, Length::Fixed(310.0))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone)]
+pub struct CreateChannelError {
+    pub message: String,
+    pub existing_channel: Option<(EntityId, String)>,
+}
+
+pub struct SidebarOptions<'a> {
+    pub width: f32,
+    pub scroll_id: &'a widget::Id,
+    pub channels_collapsed: bool,
+    pub payments_collapsed: bool,
+    pub creating_channel: bool,
+    pub new_channel_name: &'a str,
+    pub create_channel_input_id: &'a widget::Id,
+    pub create_channel_error: Option<&'a CreateChannelError>,
+    pub creating_workspace: bool,
+    pub new_workspace_name: &'a str,
+    pub create_workspace_input_id: &'a widget::Id,
+    pub is_live_server: bool,
+}
+
+pub fn is_payments_channel(name: &str) -> bool {
+    name == "payments-dev" || name == "rfc-architecture"
+}
+
 pub fn view_sidebar<'a>(
     state: &'a AppState,
     workspace: &'a WorkspaceProfile,
     center_view: &'a CenterView,
-    width: f32,
-    creating_channel: bool,
-    new_channel_name: &'a str,
-    creating_workspace: bool,
-    new_workspace_name: &'a str,
-    is_live_server: bool,
+    opts: SidebarOptions<'a>,
 ) -> Element<'a, Message> {
     let mut ws_header_items: Vec<Element<'_, Message>> = vec![
         widget::row::with_children(vec![widget::text::title4(workspace.name.as_str()).into()])
@@ -436,37 +456,66 @@ pub fn view_sidebar<'a>(
     .class(flat_hover_button_class(TOKENS.radius_sm))
     .on_press(Message::ToggleCreateChannel);
 
+    let channels_chevron = if opts.channels_collapsed {
+        "▸  CHANNELS"
+    } else {
+        "▾  CHANNELS"
+    };
+    let channels_header_btn = widget::button::custom(
+        widget::container(muted_caption(channels_chevron))
+            .padding([2, 4])
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .class(flat_hover_button_class(TOKENS.radius_sm))
+    .on_press(Message::ToggleChannelsSection);
+
     let mut general_col = widget::column::with_capacity(state.channels.len() + 8)
         .spacing(4)
         .push(
             widget::container(
                 widget::row::with_children(vec![
-                    muted_caption("▾  CHANNELS"),
+                    channels_header_btn.into(),
                     widget::space::horizontal().into(),
                     add_ch_btn.into(),
                 ])
                 .align_y(Alignment::Center),
             )
-            .padding([0, 4, 4, 4]),
+            .padding([0, 4, 4, 0]),
         );
 
-    if creating_channel {
-        general_col = general_col.push(
-            widget::row::with_children(vec![
-                widget::text_input("new-channel", new_channel_name)
-                    .on_input(Message::NewChannelNameChanged)
-                    .on_submit(|_| Message::SubmitCreateChannel)
-                    .into(),
-            ])
-            .padding([0, 2, 4, 2]),
+    if opts.creating_channel {
+        let mut form_col = widget::column::with_capacity(3).spacing(6).push(
+            widget::text_input("new-channel", opts.new_channel_name)
+                .id(opts.create_channel_input_id.clone())
+                .on_input(Message::NewChannelNameChanged)
+                .on_submit(|_| Message::SubmitCreateChannel),
         );
+        if let Some(err) = opts.create_channel_error {
+            form_col = form_col.push(colored_caption(&err.message, to_color(TOKENS.danger)));
+            if let Some((existing_id, ref existing_name)) = err.existing_channel {
+                let open_existing_btn = widget::button::custom(
+                    widget::container(tone_caption(&format!("Open #{existing_name}"), Tone::Brand))
+                        .padding([4, 8])
+                        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
+                )
+                .padding(0)
+                .class(flat_hover_button_class(TOKENS.radius_sm))
+                .on_press(Message::SelectChannel(existing_id));
+                form_col = form_col.push(open_existing_btn);
+            }
+        } else {
+            form_col = form_col.push(muted_caption("a-z, 0-9, -, _ · Enter / Esc"));
+        }
+        general_col = general_col.push(widget::container(form_col).padding([0, 2, 6, 2]));
     }
 
-    if creating_workspace {
+    if opts.creating_workspace {
         general_col = general_col.push(
             widget::column::with_children(vec![
                 muted_caption("NEW WORKSPACE"),
-                widget::text_input("workspace name", new_workspace_name)
+                widget::text_input("workspace name", opts.new_workspace_name)
+                    .id(opts.create_workspace_input_id.clone())
                     .on_input(Message::NewWorkspaceNameChanged)
                     .on_submit(|_| Message::SubmitCreateWorkspace)
                     .into(),
@@ -476,9 +525,23 @@ pub fn view_sidebar<'a>(
         );
     }
 
+    let payments_chevron = if opts.payments_collapsed {
+        "▸  PAYMENTS"
+    } else {
+        "▾  PAYMENTS"
+    };
+    let payments_header_btn = widget::button::custom(
+        widget::container(muted_caption(payments_chevron))
+            .padding([2, 4])
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .class(flat_hover_button_class(TOKENS.radius_sm))
+    .on_press(Message::TogglePaymentsSection);
+
     let mut payments_team_col = widget::column::with_capacity(state.channels.len() + 2)
         .spacing(4)
-        .push(widget::container(muted_caption("▾  PAYMENTS")).padding([4, 4, 4, 4]));
+        .push(widget::container(payments_header_btn).padding([4, 4, 4, 0]));
     let mut has_payments_channels = false;
 
     let all_cards = state.all_cards();
@@ -489,6 +552,15 @@ pub fn view_sidebar<'a>(
 
     for ch in &state.channels {
         if ch.name.starts_with("dm:") {
+            continue;
+        }
+        let is_payments = is_payments_channel(&ch.name);
+        if is_payments {
+            has_payments_channels = true;
+            if opts.payments_collapsed {
+                continue;
+            }
+        } else if opts.channels_collapsed {
             continue;
         }
         let prefix = match ch.kind {
@@ -504,9 +576,7 @@ pub fn view_sidebar<'a>(
             Some(Message::SelectChannel(ch.id)),
         );
 
-        let is_payments = ch.name == "payments-dev" || ch.name == "rfc-architecture";
         if is_payments {
-            has_payments_channels = true;
             payments_team_col = payments_team_col.push(row);
         } else {
             general_col = general_col.push(row);
@@ -579,30 +649,40 @@ pub fn view_sidebar<'a>(
         }
     }
     if dm_count == 0 {
-        let _ = is_live_server;
+        let _ = opts.is_live_server;
         dms_col = dms_col
             .push(widget::container(muted_caption("No direct messages yet")).padding([2, 6]));
     }
 
-    let mut sidebar_items: Vec<Element<'_, Message>> = vec![
+    let mut scroll_items: Vec<Element<'_, Message>> = vec![general_col.into()];
+    if has_payments_channels {
+        scroll_items.push(payments_team_col.into());
+    }
+    scroll_items.push(widget::container(h_hairline()).padding([4, 0]).into());
+    scroll_items.push(dms_col.into());
+
+    let list_scroller = widget::scrollable(
+        widget::column::with_children(scroll_items)
+            .spacing(14)
+            .padding([0, 4, 12, 0]),
+    )
+    .id(opts.scroll_id.clone())
+    .height(Length::Fill)
+    .direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new().width(6).scroller_width(4),
+    ));
+
+    let col = widget::column::with_children(vec![
         workspace_header.into(),
         h_hairline(),
         quick_jump.into(),
-        general_col.into(),
-    ];
-    if has_payments_channels {
-        sidebar_items.push(payments_team_col.into());
-    }
-    sidebar_items.push(widget::container(h_hairline()).padding([4, 0]).into());
-    sidebar_items.push(dms_col.into());
-    sidebar_items.push(widget::space::vertical().into());
-
-    let col = widget::column::with_children(sidebar_items)
-        .spacing(14)
-        .height(Length::Fill);
+        list_scroller.into(),
+    ])
+    .spacing(14)
+    .height(Length::Fill);
 
     widget::container(col)
-        .width(Length::Fixed(width))
+        .width(Length::Fixed(opts.width))
         .height(Length::Fill)
         .padding([18, 14])
         .style(

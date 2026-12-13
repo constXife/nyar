@@ -109,6 +109,16 @@ impl AppState {
                     list.retain(|m| m.id != message_id);
                 }
             }
+            GatewayEvent::ChannelCreated { channel } => {
+                if let Some(existing) = self.channels.iter_mut().find(|c| c.id == channel.id) {
+                    *existing = channel;
+                } else {
+                    self.channels.push(channel);
+                }
+                if self.active_channel_id.is_none() {
+                    self.active_channel_id = self.channels.first().map(|c| c.id);
+                }
+            }
             GatewayEvent::ChannelDeleted { channel_id, .. } => {
                 self.channels.retain(|c| c.id != channel_id);
                 self.messages_by_channel.remove(&channel_id);
@@ -285,5 +295,38 @@ mod tests {
         let active = state.active_cards();
         assert_eq!(active.len(), 2);
         assert_eq!(active[0].card.entity_key, "icm:crit");
+    }
+
+    #[test]
+    fn channel_created_event_appends_once_and_preserves_active_channel() {
+        let mut state = AppState::new("http://localhost:8080", "alice");
+        let ws_id = EntityId::now();
+        let general_id = EntityId::now();
+        state.set_channels(vec![Channel {
+            id: general_id,
+            workspace_id: ws_id,
+            name: "general".into(),
+            kind: ChannelKind::Text,
+            encrypted: false,
+            created_at: Utc::now(),
+        }]);
+        assert_eq!(state.active_channel_id, Some(general_id));
+
+        let new_ch = Channel {
+            id: EntityId::now(),
+            workspace_id: ws_id,
+            name: "release-notes".into(),
+            kind: ChannelKind::Text,
+            encrypted: false,
+            created_at: Utc::now(),
+        };
+        state.apply_gateway_event(GatewayEvent::ChannelCreated {
+            channel: new_ch.clone(),
+        });
+        state.apply_gateway_event(GatewayEvent::ChannelCreated { channel: new_ch });
+
+        assert_eq!(state.channels.len(), 2);
+        assert_eq!(state.channels[1].name, "release-notes");
+        assert_eq!(state.active_channel_id, Some(general_id));
     }
 }
