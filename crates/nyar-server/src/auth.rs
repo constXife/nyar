@@ -163,6 +163,7 @@ impl AuthProvider for DbAuthProvider {
                     app_id: tok.app_id,
                     installation_id: tok.installation_id,
                     name: tok.name,
+                    category: None,
                     delegated_by: None,
                 },
                 workspace_id: Some(tok.workspace_id),

@@ -3,34 +3,40 @@ pub mod auth;
 pub mod blob;
 pub mod bus;
 pub mod gateway;
+pub mod lease;
 pub mod oidc;
 pub mod rate_limit;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use axum::body::Bytes;
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
+use futures_util::TryStreamExt;
 use nyar_core::{
-    ActorRef, AttentionLevel, AuthContext, Channel, ChannelOverride, EntityId, LiveCard, Message,
-    Permissions, Role, SearchHit, User, Workspace,
+    ActorRef, Attachment, AttachmentStatus, AttentionLevel, AuthContext, Channel, ChannelOverride,
+    EntityId, LiveCard, Message, Permissions, Role, SearchPage, SearchRequest, SearchSort, User,
+    Workspace,
 };
 use nyar_db::{
-    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, InMemoryStore,
-    RbacStore, SearchStore, SessionRecord, SqliteStore, WorkspaceMemberInfo, WorkspaceStore,
+    AppTokenRecord, AttachmentStore, AuthStore, CardStore, ChatStore, DbError, EventLogStore,
+    InMemoryStore, RbacStore, SearchStore, SessionRecord, SqliteStore, WorkspaceMemberInfo,
+    WorkspaceStore,
 };
 use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
     CardActionCallback, CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest,
-    ExecuteCardActionRequest, GatewayEvent, ReactionSummary, SendMessageRequest,
-    ToggleReactionRequest, UpdateMemberProfileRequest, UpsertCardRequest,
+    ExecuteCardActionRequest, GatewayEvent, InitUploadRequest, InitUploadResponse, ReactionSummary,
+    SendMessageRequest, ToggleReactionRequest, UpdateMemberProfileRequest, UpsertCardRequest,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 use crate::action::{ActionDispatcher, NoopActionDispatcher};
@@ -38,11 +44,16 @@ use crate::auth::{
     APP_TOKEN_PREFIX, AuthProvider, Authorizer, DbAuthProvider, DbAuthorizer, DefaultAuthorizer,
     DevAuthProvider, RegistrationPolicy, SESSION_TOKEN_PREFIX, extract_bearer_token,
 };
-use crate::blob::{BlobError, BlobMeta, BlobStorage, InMemoryBlobStorage, LocalFsBlobStorage};
+use crate::blob::{
+    BlobError, BlobMeta, BlobStorage, DEFAULT_MAX_UPLOAD_BYTES, InMemoryBlobStorage,
+    LocalFsBlobStorage, UploadPlan, validate_sha256,
+};
 use crate::bus::{EventBus, InMemoryEventBus, SequencedEvent};
-use crate::oidc::{OidcAdapter, OidcConfig, OidcError, OidcStartResponse};
+use crate::gateway::{GatewaySessionConfig, WsConnectionGuard};
+use crate::lease::{LocalSchedulerLock, SchedulerLock};
+use crate::oidc::{OidcAdapter, OidcConfig, OidcError, OidcStartResponse, OidcStateStore};
 use crate::rate_limit::{
-    AuthRateLimitConfig, AuthRateLimiter, OptionalPeerAddr, too_many_requests,
+    AuthRateLimitConfig, AuthRateLimiter, OptionalPeerAddr, RateLimiter, too_many_requests,
 };
 
 #[derive(Debug, Clone)]
@@ -70,16 +81,28 @@ pub struct ServerServices {
     pub search: Arc<dyn SearchStore>,
     pub auth_store: Arc<dyn AuthStore>,
     pub rbac: Arc<dyn RbacStore>,
+    pub attachments: Arc<dyn AttachmentStore>,
     pub bus: Arc<dyn EventBus>,
     pub triage: Arc<dyn TriageHook>,
     pub auth: Arc<dyn AuthProvider>,
     pub authorizer: Arc<dyn Authorizer>,
     pub blobs: Arc<dyn BlobStorage>,
+    pub max_upload_bytes: u64,
     pub actions: Arc<dyn ActionDispatcher>,
     pub registration_policy: RegistrationPolicy,
     pub local_auth_enabled: bool,
     pub oidc: Option<Arc<OidcAdapter>>,
-    pub rate_limiter: Arc<AuthRateLimiter>,
+    pub rate_limiter: Arc<dyn RateLimiter>,
+    pub scheduler_lock: Arc<dyn SchedulerLock>,
+    pub max_ws_connections: Option<usize>,
+    pub active_ws_connections: Arc<AtomicUsize>,
+    pub draining: Arc<AtomicBool>,
+    pub drain_window_ms: u64,
+    pub ws_heartbeat_interval: std::time::Duration,
+    pub ws_idle_timeout: std::time::Duration,
+    password_hash_semaphore: Arc<Semaphore>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl ServerServices {
@@ -92,8 +115,10 @@ impl ServerServices {
             + SearchStore
             + AuthStore
             + RbacStore
+            + AttachmentStore
             + 'static,
     {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             workspaces: store.clone(),
             chat: store.clone(),
@@ -101,17 +126,29 @@ impl ServerServices {
             events: store.clone(),
             search: store.clone(),
             auth_store: store.clone(),
-            rbac: store,
+            rbac: store.clone(),
+            attachments: store,
             bus: Arc::new(InMemoryEventBus::default()),
             triage: Arc::new(DefaultTriageHook),
             auth: Arc::new(DevAuthProvider),
             authorizer: Arc::new(DefaultAuthorizer),
             blobs: Arc::new(InMemoryBlobStorage::default()),
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             actions: Arc::new(NoopActionDispatcher),
             registration_policy: RegistrationPolicy::Open,
             local_auth_enabled: true,
             oidc: None,
             rate_limiter: Arc::new(AuthRateLimiter::default()),
+            scheduler_lock: Arc::new(LocalSchedulerLock),
+            max_ws_connections: None,
+            active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            draining: Arc::new(AtomicBool::new(false)),
+            drain_window_ms: 0,
+            ws_heartbeat_interval: std::time::Duration::from_secs(30),
+            ws_idle_timeout: std::time::Duration::from_secs(90),
+            password_hash_semaphore: Arc::new(Semaphore::new(8)),
+            shutdown_tx: Arc::new(shutdown_tx),
+            shutdown_rx,
         }
     }
 
@@ -145,6 +182,11 @@ impl ServerServices {
         self
     }
 
+    pub fn with_max_upload_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_upload_bytes = max_bytes;
+        self
+    }
+
     pub fn with_actions(mut self, actions: Arc<dyn ActionDispatcher>) -> Self {
         self.actions = actions;
         self
@@ -165,9 +207,59 @@ impl ServerServices {
         self
     }
 
-    pub fn with_rate_limiter(mut self, limiter: Arc<AuthRateLimiter>) -> Self {
+    pub fn with_oidc_with_store(
+        mut self,
+        config: OidcConfig,
+        state_store: Arc<dyn OidcStateStore>,
+    ) -> Self {
+        self.oidc = Some(Arc::new(OidcAdapter::with_state_store(config, state_store)));
+        self
+    }
+
+    pub fn with_rate_limiter(mut self, limiter: Arc<dyn RateLimiter>) -> Self {
         self.rate_limiter = limiter;
         self
+    }
+
+    pub fn with_scheduler_lock(mut self, lock: Arc<dyn SchedulerLock>) -> Self {
+        self.scheduler_lock = lock;
+        self
+    }
+
+    pub fn with_max_password_hash_concurrency(mut self, permits: usize) -> Self {
+        self.password_hash_semaphore = Arc::new(Semaphore::new(permits.max(1)));
+        self
+    }
+
+    pub fn with_max_ws_connections(mut self, limit: usize) -> Self {
+        self.max_ws_connections = Some(limit);
+        self
+    }
+
+    pub fn with_drain_window_ms(mut self, ms: u64) -> Self {
+        self.drain_window_ms = ms;
+        self
+    }
+
+    pub fn with_ws_heartbeat(
+        mut self,
+        interval: std::time::Duration,
+        idle_timeout: std::time::Duration,
+    ) -> Self {
+        self.ws_heartbeat_interval = interval;
+        self.ws_idle_timeout = idle_timeout;
+        self
+    }
+
+    /// Transitions this node into draining mode: `/readyz` returns `503`, new WebSocket
+    /// connections are rejected, and active WebSocket sessions receive a staggered `Close(1001)`.
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn active_ws_connections(&self) -> usize {
+        self.active_ws_connections.load(Ordering::Acquire)
     }
 }
 
@@ -213,13 +305,19 @@ struct UpsertCardResponse {
 struct ListMessagesQuery {
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    around: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
 struct SearchQuery {
     q: String,
+    #[serde(default)]
+    sort: Option<String>,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Deserialize)]
@@ -348,6 +446,7 @@ pub fn router(services: ServerServices) -> Router {
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/v1/auth/providers", get(auth_providers))
         .route("/v1/auth/register", post(register_local))
         .route("/v1/auth/login", post(login_local))
@@ -426,7 +525,22 @@ pub fn router(services: ServerServices) -> Router {
             post(execute_card_action),
         )
         .route("/v1/workspaces/{workspace_id}/search", get(search_messages))
-        .route("/v1/workspaces/{workspace_id}/blobs", post(upload_blob))
+        .route(
+            "/v1/workspaces/{workspace_id}/attachments",
+            get(search_attachments),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/blobs/init",
+            post(init_blob_upload),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/blobs/uploads/{upload_id}",
+            put(upload_blob_stream).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/blobs/{upload_id}/complete",
+            post(complete_blob_upload),
+        )
         .route(
             "/v1/workspaces/{workspace_id}/blobs/{sha256}",
             get(download_blob),
@@ -436,6 +550,13 @@ pub fn router(services: ServerServices) -> Router {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+async fn readyz(State(state): State<AppState>) -> (StatusCode, &'static str) {
+    if state.services.draining.load(Ordering::Acquire) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "draining");
+    }
+    (StatusCode::OK, "ready")
 }
 
 async fn auth_providers(State(state): State<AppState>) -> Json<AuthProvidersResponse> {
@@ -466,7 +587,7 @@ struct SessionMeta {
 fn extract_session_meta(
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
-    rate_limiter: &AuthRateLimiter,
+    rate_limiter: &dyn RateLimiter,
     explicit_device: Option<&str>,
 ) -> SessionMeta {
     let device_name = explicit_device
@@ -545,7 +666,7 @@ async fn register_local(
         return Err(StatusCode::FORBIDDEN.into_response());
     }
     let ip = state.services.rate_limiter.client_ip(peer, &headers);
-    if let Err(retry_after) = state.services.rate_limiter.check_register(&ip) {
+    if let Err(retry_after) = state.services.rate_limiter.check_register(&ip).await {
         return Err(too_many_requests(retry_after));
     }
 
@@ -562,7 +683,17 @@ async fn register_local(
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
 
-    let password_hash = nyar_crypto::hash_password(&req.password)
+    let _permit = state
+        .services
+        .password_hash_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    let password = req.password;
+    let password_hash = tokio::task::spawn_blocking(move || nyar_crypto::hash_password(&password))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
         .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
 
     let now = Utc::now();
@@ -593,7 +724,7 @@ async fn register_local(
     let meta = extract_session_meta(
         peer,
         &headers,
-        &state.services.rate_limiter,
+        state.services.rate_limiter.as_ref(),
         req.device_name.as_deref(),
     );
     state
@@ -636,7 +767,7 @@ async fn login_local(
     }
     let handle = req.handle.trim().to_lowercase();
     let ip = state.services.rate_limiter.client_ip(peer, &headers);
-    if let Err(retry_after) = state.services.rate_limiter.check_login(&ip, &handle) {
+    if let Err(retry_after) = state.services.rate_limiter.check_login(&ip, &handle).await {
         return Err(too_many_requests(retry_after));
     }
 
@@ -650,7 +781,20 @@ async fn login_local(
         return Err(StatusCode::UNAUTHORIZED.into_response());
     };
 
-    if !nyar_crypto::verify_password(&req.password, &password_hash) {
+    let _permit = state
+        .services
+        .password_hash_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    let password = req.password;
+    let verified = tokio::task::spawn_blocking(move || {
+        nyar_crypto::verify_password(&password, &password_hash)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    if !verified {
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
 
@@ -660,7 +804,7 @@ async fn login_local(
     let meta = extract_session_meta(
         peer,
         &headers,
-        &state.services.rate_limiter,
+        state.services.rate_limiter.as_ref(),
         req.device_name.as_deref(),
     );
     state
@@ -822,7 +966,7 @@ async fn oidc_start(
     State(state): State<AppState>,
 ) -> Result<Json<OidcStartResponse>, Response> {
     let ip = state.services.rate_limiter.client_ip(peer, &headers);
-    if let Err(retry_after) = state.services.rate_limiter.check_oidc_start(&ip) {
+    if let Err(retry_after) = state.services.rate_limiter.check_oidc_start(&ip).await {
         return Err(too_many_requests(retry_after));
     }
 
@@ -892,7 +1036,7 @@ async fn oidc_callback(
     let meta = extract_session_meta(
         peer,
         &headers,
-        &state.services.rate_limiter,
+        state.services.rate_limiter.as_ref(),
         default_oidc_device,
     );
     state
@@ -983,17 +1127,83 @@ async fn ws_gateway(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<Response, Response> {
+    if state.services.draining.load(Ordering::Acquire) {
+        return Err(service_unavailable_retry_after(5));
+    }
     let ctx = state
         .services
         .auth
         .authenticate(&headers)
         .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        .map_err(|_| StatusCode::UNAUTHORIZED.into_response())?;
+    if let Err(retry_after) = state
+        .services
+        .rate_limiter
+        .check_ws_connect(&ctx.actor.actor_key())
+        .await
+    {
+        return Err(too_many_requests(retry_after));
+    }
+
+    let counter = state.services.active_ws_connections.clone();
+    if let Some(max) = state.services.max_ws_connections {
+        let admitted = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < max).then_some(cur + 1)
+        });
+        if admitted.is_err() {
+            return Err(service_unavailable_retry_after(5));
+        }
+    } else {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+    let guard = WsConnectionGuard::new(counter);
+
+    let initial_workspaces = if let Some(ws_id) = ctx.workspace_id {
+        vec![ws_id]
+    } else {
+        let all = state
+            .services
+            .workspaces
+            .list_workspaces()
+            .await
+            .unwrap_or_default();
+        let mut allowed = Vec::with_capacity(all.len());
+        for workspace in all {
+            if state
+                .services
+                .authorizer
+                .authorize(&ctx, workspace.id, Permissions::VIEW_CHANNEL, None)
+                .await
+            {
+                allowed.push(workspace.id);
+            }
+        }
+        allowed
+    };
+
     let authorizer = state.services.authorizer.clone();
     let bus = state.services.bus.clone();
     let events = state.services.events.clone();
-    Ok(ws.on_upgrade(move |socket| gateway::handle_socket(socket, ctx, authorizer, bus, events)))
+    let cfg = GatewaySessionConfig {
+        initial_workspaces,
+        shutdown: state.services.shutdown_rx.clone(),
+        drain_window_ms: state.services.drain_window_ms,
+        ws_heartbeat_interval: state.services.ws_heartbeat_interval,
+        ws_idle_timeout: state.services.ws_idle_timeout,
+        guard,
+    };
+    Ok(ws
+        .on_upgrade(move |socket| gateway::handle_socket(socket, ctx, authorizer, bus, events, cfg))
+        .into_response())
+}
+
+fn service_unavailable_retry_after(seconds: u64) -> Response {
+    let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    if let Ok(val) = HeaderValue::from_str(&seconds.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
 }
 
 async fn list_workspaces(
@@ -1209,6 +1419,7 @@ async fn update_my_workspace_profile(
         .map_err(|e| match e {
             DbError::NotFound(_) => StatusCode::NOT_FOUND,
             DbError::Conflict(_) => StatusCode::CONFLICT,
+            DbError::InvalidQuery(_) => StatusCode::BAD_REQUEST,
             DbError::Internal(msg) => {
                 tracing::error!(error = %msg, "update_member_profile failed");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -1447,6 +1658,7 @@ async fn create_channel(
         .map_err(|err| match err {
             DbError::Conflict(_) => StatusCode::CONFLICT,
             DbError::NotFound(_) => StatusCode::NOT_FOUND,
+            DbError::InvalidQuery(_) => StatusCode::BAD_REQUEST,
             DbError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         })
 }
@@ -1508,13 +1720,24 @@ async fn list_messages(
     state
         .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, Some(ch_id))
         .await?;
-    state
-        .services
-        .chat
-        .list_messages(ws_id, ch_id, query.limit.clamp(1, 200))
-        .await
-        .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    let limit = query.limit.clamp(1, 200);
+    if let Some(around) = query.around {
+        state
+            .services
+            .chat
+            .list_messages_around(ws_id, ch_id, EntityId::from_uuid(around), limit)
+            .await
+            .map(Json)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    } else {
+        state
+            .services
+            .chat
+            .list_messages(ws_id, ch_id, limit)
+            .await
+            .map(Json)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
 }
 
 async fn send_message(
@@ -1554,6 +1777,7 @@ async fn send_message(
         .map_err(|err| match err {
             DbError::NotFound(_) => StatusCode::NOT_FOUND,
             DbError::Conflict(_) => StatusCode::CONFLICT,
+            DbError::InvalidQuery(_) => StatusCode::BAD_REQUEST,
             DbError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         })?;
 
@@ -1960,52 +2184,318 @@ async fn search_messages(
     Path(workspace_id): Path<Uuid>,
     Query(query): Query<SearchQuery>,
     State(state): State<AppState>,
-) -> Result<Json<Vec<SearchHit>>, StatusCode> {
+) -> Result<Json<SearchPage>, StatusCode> {
     let ws_id = EntityId::from_uuid(workspace_id);
-    state
+    let ctx = state
         .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
         .await?;
+
+    let channels = state
+        .services
+        .chat
+        .list_channels(ws_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut allowed_channel_ids = Vec::with_capacity(channels.len());
+    for ch in channels {
+        if state
+            .services
+            .authorizer
+            .authorize(&ctx, ws_id, Permissions::VIEW_CHANNEL, Some(ch.id))
+            .await
+        {
+            allowed_channel_ids.push(ch.id);
+        }
+    }
+
+    let req = SearchRequest {
+        raw_query: query.q,
+        sort: query
+            .sort
+            .as_deref()
+            .and_then(SearchSort::parse)
+            .unwrap_or_default(),
+        limit: query.limit.clamp(1, 100),
+        offset: query.offset,
+        allowed_channel_ids: Some(allowed_channel_ids),
+    };
+
     state
         .services
         .search
-        .search_messages(ws_id, &query.q, query.limit.clamp(1, 100))
+        .search(ws_id, &req)
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            DbError::InvalidQuery(_) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        })
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachmentSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_attachment_limit")]
+    limit: usize,
+}
+
+fn default_attachment_limit() -> usize {
+    50
+}
+
+async fn search_attachments(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    Query(query): Query<AttachmentSearchQuery>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Attachment>>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
+    let channels = state
+        .services
+        .chat
+        .list_channels(ws_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut allowed_channel_ids = Vec::with_capacity(channels.len());
+    for ch in channels {
+        if state
+            .services
+            .authorizer
+            .authorize(&ctx, ws_id, Permissions::VIEW_CHANNEL, Some(ch.id))
+            .await
+        {
+            allowed_channel_ids.push(ch.id);
+        }
+    }
+    state
+        .services
+        .attachments
+        .search_attachments(ws_id, &query.q, Some(&allowed_channel_ids), query.limit)
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-async fn upload_blob(
+async fn init_blob_upload(
     headers: HeaderMap,
     Path(workspace_id): Path<Uuid>,
     State(state): State<AppState>,
-    body: Bytes,
-) -> Result<(StatusCode, Json<BlobMeta>), StatusCode> {
+    Json(req): Json<InitUploadRequest>,
+) -> Result<(StatusCode, Json<InitUploadResponse>), StatusCode> {
     let ws_id = EntityId::from_uuid(workspace_id);
-    state
-        .authorize(&headers, ws_id, Permissions::UPLOAD_BLOBS, None)
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::UPLOAD_BLOBS, req.channel_id)
         .await?;
-    state
+
+    if req.size_bytes > state.services.max_upload_bytes {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    validate_sha256(&req.sha256).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let sha256 = req.sha256.to_lowercase();
+    let filename = req.filename.trim();
+    if filename.is_empty() || filename.len() > 255 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let exists = state
         .services
         .blobs
-        .put(ws_id, body.to_vec())
+        .exists(ws_id, &sha256)
         .await
-        .map(|meta| (StatusCode::CREATED, Json(meta)))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let attachment_id = EntityId::now();
+    let status = if exists {
+        AttachmentStatus::Ready
+    } else {
+        AttachmentStatus::Pending
+    };
+    let attachment = state
+        .services
+        .attachments
+        .create_attachment(Attachment {
+            id: attachment_id,
+            workspace_id: ws_id,
+            channel_id: req.channel_id,
+            uploader_key: ctx.actor.actor_key(),
+            filename: filename.to_string(),
+            mime_type: req.mime_type.clone(),
+            size_bytes: req.size_bytes,
+            sha256: sha256.clone(),
+            encrypted: req.encrypted,
+            status,
+            created_at: Utc::now(),
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if exists {
+        return Ok((
+            StatusCode::OK,
+            Json(InitUploadResponse {
+                attachment,
+                already_exists: true,
+                upload_url: None,
+                headers: Vec::new(),
+            }),
+        ));
+    }
+
+    let plan = state
+        .services
+        .blobs
+        .initiate_upload(
+            ws_id,
+            attachment.id,
+            &sha256,
+            req.size_bytes,
+            &req.mime_type,
+        )
+        .await
+        .map_err(|err| match err {
+            BlobError::InvalidDigest => StatusCode::BAD_REQUEST,
+            BlobError::SizeExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
+
+    let (upload_url, upload_headers) = match plan {
+        UploadPlan::LocalProxy => (
+            Some(format!(
+                "/v1/workspaces/{ws_id}/blobs/uploads/{}",
+                attachment.id
+            )),
+            Vec::new(),
+        ),
+        UploadPlan::DirectUrl { url, headers } => (Some(url), headers),
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(InitUploadResponse {
+            attachment,
+            already_exists: false,
+            upload_url,
+            headers: upload_headers,
+        }),
+    ))
+}
+
+async fn upload_blob_stream(
+    headers: HeaderMap,
+    Path((workspace_id, upload_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<BlobMeta>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let att_id = EntityId::from_uuid(upload_id);
+    let att = state
+        .services
+        .attachments
+        .get_attachment(ws_id, att_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    state
+        .authorize(&headers, ws_id, Permissions::UPLOAD_BLOBS, att.channel_id)
+        .await?;
+
+    let max_bytes = att.size_bytes.min(state.services.max_upload_bytes);
+    let stream = Box::pin(body.into_data_stream().map_err(|e| e.to_string()));
+    let meta = state
+        .services
+        .blobs
+        .put_stream(ws_id, &att.sha256, max_bytes, stream)
+        .await
+        .map_err(|err| match err {
+            BlobError::SizeExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            BlobError::InvalidDigest | BlobError::DigestMismatch { .. } => StatusCode::BAD_REQUEST,
+            BlobError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
+    Ok(Json(meta))
+}
+
+async fn complete_blob_upload(
+    headers: HeaderMap,
+    Path((workspace_id, upload_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
+) -> Result<Json<Attachment>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let att_id = EntityId::from_uuid(upload_id);
+    let att = state
+        .services
+        .attachments
+        .get_attachment(ws_id, att_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    state
+        .authorize(&headers, ws_id, Permissions::UPLOAD_BLOBS, att.channel_id)
+        .await?;
+
+    if att.status == AttachmentStatus::Ready {
+        return Ok(Json(att));
+    }
+
+    let ok = state
+        .services
+        .blobs
+        .verify_uploaded(ws_id, &att.sha256, att.size_bytes)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !ok {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    let ready = state
+        .services
+        .attachments
+        .mark_attachment_ready(ws_id, att_id, att.size_bytes, att.sha256)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(ready))
 }
 
 async fn download_blob(
     headers: HeaderMap,
     Path((workspace_id, sha256)): Path<(Uuid, String)>,
     State(state): State<AppState>,
-) -> Result<Bytes, StatusCode> {
+) -> Result<Response, StatusCode> {
     let ws_id = EntityId::from_uuid(workspace_id);
     state
         .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
         .await?;
+    match state
+        .services
+        .blobs
+        .download_redirect_url(ws_id, &sha256)
+        .await
+    {
+        Ok(Some(url)) => return Ok(Redirect::temporary(&url).into_response()),
+        Ok(None) => {}
+        Err(BlobError::InvalidDigest) => return Err(StatusCode::BAD_REQUEST),
+        Err(BlobError::SizeExceeded { .. } | BlobError::DigestMismatch { .. }) => {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Err(BlobError::Io(_)) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
     match state.services.blobs.get(ws_id, &sha256).await {
-        Ok(Some(bytes)) => Ok(Bytes::from(bytes)),
+        Ok(Some(bytes)) => {
+            let mut resp = Bytes::from(bytes).into_response();
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            Ok(resp)
+        }
         Ok(None) => Err(StatusCode::NOT_FOUND),
         Err(BlobError::InvalidDigest) => Err(StatusCode::BAD_REQUEST),
+        Err(BlobError::SizeExceeded { .. } | BlobError::DigestMismatch { .. }) => {
+            Err(StatusCode::BAD_REQUEST)
+        }
         Err(BlobError::Io(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -2065,14 +2555,65 @@ pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
         services
     };
 
-    let app = router(services);
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "nyar-server listening");
+    serve_with_graceful_shutdown(listener, services).await
+}
+
+/// Serves `router(services)` on `listener` and handles `SIGINT` / `SIGTERM` by calling
+/// `services.begin_drain()`, waiting for the configured `drain_window_ms` so active WebSockets
+/// close cleanly, and then completing graceful HTTP shutdown.
+pub async fn serve_with_graceful_shutdown(
+    listener: tokio::net::TcpListener,
+    services: ServerServices,
+) -> std::io::Result<()> {
+    let drain_services = services.clone();
+    let app = router(services);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        tracing::info!(
+            active_ws = drain_services.active_ws_connections(),
+            drain_window_ms = drain_services.drain_window_ms,
+            "shutdown signal received, draining connections"
+        );
+        drain_services.begin_drain();
+        if drain_services.drain_window_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                drain_services.drain_window_ms,
+            ))
+            .await;
+        }
+    })
     .await
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[cfg(test)]
@@ -2170,10 +2711,10 @@ mod tests {
             }
         ));
 
-        // Verify FTS search endpoint works end-to-end
-        let hits: Vec<SearchHit> = http
+        // Verify structured FTS + LiveCard search endpoint works end-to-end
+        let page: SearchPage = http
             .get(format!(
-                "http://{addr}/v1/workspaces/{workspace_id}/search?q=payments"
+                "http://{addr}/v1/workspaces/{workspace_id}/search?q=payments&sort=newest&limit=25&offset=0"
             ))
             .send()
             .await
@@ -2181,22 +2722,126 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(hits.len(), 1);
+        assert_eq!(page.hits.len(), 2);
+        assert_eq!(page.total, 2);
 
-        // Verify Blob upload + download roundtrip
-        let blob_meta: BlobMeta = http
-            .post(format!("http://{addr}/v1/workspaces/{workspace_id}/blobs"))
-            .body(b"grafana-screenshot-bytes".to_vec())
+        let msg_only: SearchPage = http
+            .get(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/search?q=payments+type:message"
+            ))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
+        assert_eq!(msg_only.hits.len(), 1);
+        assert_eq!(msg_only.hits[0].kind, nyar_core::SearchHitKind::Message);
+
+        let card_only: SearchPage = http
+            .get(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/search?q=payments+type:card"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(card_only.hits.len(), 1);
+        assert_eq!(card_only.hits[0].kind, nyar_core::SearchHitKind::Card);
+
+        // Verify two-phase Blob upload (init -> streaming PUT -> complete) + download roundtrip
+        let payload = b"grafana-screenshot-bytes".to_vec();
+        let sha = nyar_crypto::sha256_hex(&payload);
+        let init_resp: InitUploadResponse = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/blobs/init"
+            ))
+            .json(&InitUploadRequest {
+                filename: "grafana-canary.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: payload.len() as u64,
+                sha256: sha.clone(),
+                channel_id: Some(general_id),
+                encrypted: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!init_resp.already_exists);
+        let upload_path = init_resp.upload_url.expect("local upload url");
+        http.put(format!("http://{addr}{upload_path}"))
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let completed: Attachment = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/blobs/{}/complete",
+                init_resp.attachment.id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(completed.status, AttachmentStatus::Ready);
+
+        // Deduplication: second init with same sha256 skips PUT+complete
+        let dedup_resp: InitUploadResponse = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/blobs/init"
+            ))
+            .json(&InitUploadRequest {
+                filename: "grafana-copy.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: payload.len() as u64,
+                sha256: sha.clone(),
+                channel_id: Some(general_id),
+                encrypted: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(dedup_resp.already_exists);
+        assert!(dedup_resp.upload_url.is_none());
+
+        // Search attachments by filename
+        let found_files: Vec<Attachment> = http
+            .get(format!(
+                "http://{addr}/v1/workspaces/{workspace_id}/attachments?q=canary"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(found_files.len(), 1);
+        assert_eq!(found_files[0].filename, "grafana-canary.png");
+
         let fetched = http
             .get(format!(
                 "http://{addr}/v1/workspaces/{workspace_id}/blobs/{}",
-                blob_meta.sha256
+                completed.sha256
             ))
             .send()
             .await
@@ -2248,6 +2893,7 @@ mod tests {
                     app_id: EntityId::now(),
                     installation_id: EntityId::now(),
                     name: "ci-bot".into(),
+                    category: Some("ci".into()),
                     delegated_by: None,
                 },
                 workspace_id: Some(ws_id),
@@ -3512,11 +4158,23 @@ mod tests {
             .await
             .unwrap();
 
-        // Upload an avatar blob in ws_a
-        let blob_resp: serde_json::Value = http
-            .post(format!("http://{addr}/v1/workspaces/{}/blobs", ws_a.id))
+        // Upload an avatar blob in ws_a via two-phase init -> PUT -> complete
+        let avatar_bytes = vec![0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4];
+        let avatar_sha = nyar_crypto::sha256_hex(&avatar_bytes);
+        let init_avatar: InitUploadResponse = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{}/blobs/init",
+                ws_a.id
+            ))
             .bearer_auth(&token)
-            .body(vec![0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
+            .json(&InitUploadRequest {
+                filename: "avatar.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: avatar_bytes.len() as u64,
+                sha256: avatar_sha.clone(),
+                channel_id: None,
+                encrypted: false,
+            })
             .send()
             .await
             .unwrap()
@@ -3525,7 +4183,25 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let avatar_sha = blob_resp["sha256"].as_str().unwrap().to_string();
+        let upload_path = init_avatar.upload_url.expect("local upload path");
+        http.put(format!("http://{addr}{upload_path}"))
+            .bearer_auth(&token)
+            .body(avatar_bytes)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        http.post(format!(
+            "http://{addr}/v1/workspaces/{}/blobs/{}/complete",
+            ws_a.id, init_avatar.attachment.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 
         // Update profile in ws_a
         let updated: WorkspaceMemberInfo = http
@@ -3628,5 +4304,206 @@ mod tests {
         assert_eq!(cleared.display_name, "Alice Global");
         assert_eq!(cleared.nickname, None);
         assert_eq!(cleared.avatar_blob_sha256, None);
+    }
+
+    #[tokio::test]
+    async fn readyz_and_graceful_ws_drain_reject_new_and_close_active() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let _ws_id = store.ensure_default_workspace().await.unwrap();
+        let services = ServerServices::from_store(store);
+        let control = services.clone();
+        let app = router(services);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        let ready = http
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/v1/gateway"))
+            .await
+            .expect("connect ws");
+        let _ = ws.next().await.unwrap().unwrap(); // Ready
+        assert_eq!(control.active_ws_connections(), 1);
+
+        // Trigger graceful drain
+        control.begin_drain();
+
+        let draining = http
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // New WebSocket upgrades must be rejected while draining
+        let rejected = connect_async(format!("ws://{addr}/v1/gateway")).await;
+        assert!(rejected.is_err());
+
+        // Active socket receives Close(1001 Going Away)
+        let close_msg = ws.next().await.unwrap().unwrap();
+        match close_msg {
+            tokio_tungstenite::tungstenite::Message::Close(Some(frame)) => {
+                assert_eq!(
+                    frame.code,
+                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away
+                );
+            }
+            other => panic!("expected Close(1001), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn max_ws_connections_enforces_admission_limit_and_releases_on_drop() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let _ws_id = store.ensure_default_workspace().await.unwrap();
+        let services = ServerServices::from_store(store).with_max_ws_connections(1);
+        let control = services.clone();
+        let app = router(services);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws1, _) = connect_async(format!("ws://{addr}/v1/gateway"))
+            .await
+            .expect("first ws admitted");
+        let _ = ws1.next().await.unwrap().unwrap(); // Ready
+        assert_eq!(control.active_ws_connections(), 1);
+
+        // Second concurrent connection exceeds max_ws_connections(1)
+        let ws2 = connect_async(format!("ws://{addr}/v1/gateway")).await;
+        assert!(ws2.is_err());
+
+        // Closing first connection releases the slot
+        let _ = ws1.close(None).await;
+        drop(ws1);
+        for _ in 0..20 {
+            if control.active_ws_connections() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(control.active_ws_connections(), 0);
+
+        let (mut ws3, _) = connect_async(format!("ws://{addr}/v1/gateway"))
+            .await
+            .expect("slot released after drop");
+        let _ = ws3.next().await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn blob_download_redirects_when_storage_provides_presigned_url() {
+        struct RedirectBlobStorage;
+
+        #[async_trait::async_trait]
+        impl BlobStorage for RedirectBlobStorage {
+            async fn put(
+                &self,
+                workspace_id: EntityId,
+                data: Vec<u8>,
+            ) -> Result<BlobMeta, BlobError> {
+                Ok(BlobMeta {
+                    workspace_id,
+                    sha256: nyar_crypto::sha256_hex(&data),
+                    size: data.len(),
+                })
+            }
+
+            async fn get(
+                &self,
+                _workspace_id: EntityId,
+                _sha256: &str,
+            ) -> Result<Option<Vec<u8>>, BlobError> {
+                panic!("get() must not be called when download_redirect_url returns Some");
+            }
+
+            async fn download_redirect_url(
+                &self,
+                workspace_id: EntityId,
+                sha256: &str,
+            ) -> Result<Option<String>, BlobError> {
+                Ok(Some(format!(
+                    "https://cdn.example.invalid/{workspace_id}/{sha256}?sig=test"
+                )))
+            }
+        }
+
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let ws_id = store.ensure_default_workspace().await.unwrap();
+        let app =
+            router(ServerServices::from_store(store).with_blobs(Arc::new(RedirectBlobStorage)));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let sha = nyar_crypto::sha256_hex(b"hello-cloud");
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let resp = http
+            .get(format!("http://{addr}/v1/workspaces/{ws_id}/blobs/{sha}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            resp.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("https://cdn.example.invalid/{ws_id}/{sha}?sig=test").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_idle_timeout_reaps_silent_connections() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let _ws_id = store.ensure_default_workspace().await.unwrap();
+        let services = ServerServices::from_store(store).with_ws_heartbeat(
+            std::time::Duration::from_millis(25),
+            std::time::Duration::from_millis(75),
+        );
+        let control = services.clone();
+        let app = router(services);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/v1/gateway"))
+            .await
+            .expect("connect ws");
+        let _ = ws.next().await.unwrap().unwrap(); // Ready
+        assert_eq!(control.active_ws_connections(), 1);
+
+        // Stop polling `ws` to simulate a half-open / dead client that stops replying to Pings.
+        for _ in 0..25 {
+            if control.active_ws_connections() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            control.active_ws_connections(),
+            0,
+            "expected idle WebSocket to be reaped by server"
+        );
+        drop(ws);
     }
 }

@@ -5,8 +5,11 @@ use cosmic::iced::window;
 use nyar_client::{
     AuthProvidersInfo, AuthSessionResponse, GatewayUpdate, SessionInfo, WorkspaceMemberInfo,
 };
-use nyar_core::{Channel, EntityId, LiveCard, Message as ChatMessage, SearchHit, Workspace};
+use nyar_core::{
+    Channel, EntityId, LiveCard, Message as ChatMessage, SearchPage, SearchSort, Workspace,
+};
 use nyar_protocol::ReactionSummary;
+use nyar_ui_core::FilterMenuLevel;
 
 #[derive(Clone, Debug)]
 pub struct Flags {
@@ -21,6 +24,9 @@ pub struct Flags {
     pub initial_draft: String,
     pub open_demo_context_menu: bool,
     pub open_demo_profile_menu: bool,
+    pub initial_search_query: Option<String>,
+    pub open_palette: bool,
+    pub open_filter_menu: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +139,6 @@ pub enum ThemeMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CenterView {
     Channel,
-    Search,
     Settings,
     Thread {
         thread_id: Option<EntityId>,
@@ -147,6 +152,7 @@ pub enum RightView {
     Hidden,
     Members,
     Profile(String),
+    Search,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +189,18 @@ pub struct DeleteChannelTarget {
 pub enum MenuAnchor {
     Button,
     Cursor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyShortcut {
+    Palette,
+    FindInChannel,
+    FindAll,
+    ToggleSidebar,
+    Escape,
+    ArrowUp,
+    ArrowDown,
+    Enter,
 }
 
 #[derive(Debug, Clone)]
@@ -250,7 +268,22 @@ pub enum Message {
         title: String,
     },
     SendThreadReply,
-    ToggleSearch,
+    OpenPalette(String),
+    ClosePalette,
+    PaletteQueryChanged(String),
+    PaletteMoveSelection(isize),
+    PaletteActivateSelected,
+    PaletteActivateIndex(usize),
+    PaletteConfirmCommand,
+    PaletteCancelConfirm,
+    OpenSearchPanel(Option<String>),
+    CloseSearchPanel,
+    ReopenSavedSearch,
+    ToggleSearchFilterMenu,
+    CloseSearchFilterMenu,
+    SearchFilterMenuNavigate(FilterMenuLevel),
+    SearchFilterMenuMove(isize),
+    SearchFilterMenuActivate,
     OpenSettings,
     ProfileDisplayNameChanged(String),
     ProfileNicknameChanged(String),
@@ -268,11 +301,31 @@ pub enum Message {
     RevokeOtherSessions,
     SetThemeMode(ThemeMode),
     SearchQueryChanged(String),
+    SearchClearQuery,
+    SearchClearFilters,
+    ToggleSearchExtraFilters,
+    SearchAfterDateChanged(String),
+    SearchBeforeDateChanged(String),
+    SearchSortChanged(SearchSort),
+    SearchApplyFilter {
+        key: String,
+        value: Option<String>,
+        from_dropdown: bool,
+    },
     SubmitSearch,
+    SearchLoadMore,
     SearchResultsLoaded {
         query: String,
-        result: Result<Vec<SearchHit>, String>,
+        sort: SearchSort,
+        append: bool,
+        result: Result<SearchPage, String>,
+        local_only: bool,
     },
+    SearchSelectHit(usize),
+    SearchMoveSelection(isize),
+    SearchOpenHit(usize),
+    SearchOpenSelected,
+    KeyShortcut(KeyShortcut),
     JumpToMessage {
         channel_id: EntityId,
         message_id: EntityId,

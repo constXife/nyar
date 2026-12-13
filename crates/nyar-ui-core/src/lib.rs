@@ -1,9 +1,15 @@
+pub mod search;
 pub mod theme;
 
 use std::collections::HashMap;
 
 use nyar_core::{AttentionLevel, CardStatus, Channel, EntityId, LiveCard, Message, PhaseState};
 use nyar_protocol::GatewayEvent;
+pub use search::{
+    CommandId, CommandSpec, FilterKey, FilterMenuLevel, HighlightSpan, PaletteAction,
+    PaletteContext, PaletteItem, PaletteMode, apply_filter_to_query, available_commands,
+    build_palette_items, detect_typed_filter_prefix, highlight_segments,
+};
 pub use theme::{Rgba, ThemeTokens, Tone, ToneColors, card_tone, phase_tone};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

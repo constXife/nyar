@@ -17,6 +17,8 @@ pub enum ActorRef {
         installation_id: EntityId,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         delegated_by: Option<EntityId>,
     },
 }
@@ -26,6 +28,17 @@ impl ActorRef {
         match self {
             Self::User { handle, .. } => handle,
             Self::App { name, .. } => name,
+        }
+    }
+
+    pub fn is_app(&self) -> bool {
+        matches!(self, Self::App { .. })
+    }
+
+    pub fn app_category(&self) -> Option<&str> {
+        match self {
+            Self::App { category, .. } => category.as_deref(),
+            Self::User { .. } => None,
         }
     }
 

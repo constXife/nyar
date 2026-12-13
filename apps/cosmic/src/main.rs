@@ -20,21 +20,27 @@ use cosmic::iced::{
     Alignment, Background, Color, Length, Size, Subscription, keyboard, stream, window,
 };
 use cosmic::widget;
-use cosmic::{Element, executor};
+use cosmic::{Application, Element, executor};
 use futures_util::SinkExt;
 use nyar_client::{ClientError, GatewayUpdate, NyarClient, SessionInfo, WorkspaceMemberInfo};
 use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
-use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent, SearchHit};
+use nyar_core::{
+    ActorRef, ChannelKind, EntityId, MessageContent, ParsedSearchQuery, SearchHitKind,
+    SearchRequest, merge_search_pages,
+};
 use nyar_protocol::{
     CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest, ExecuteCardActionRequest,
     GatewayEvent, SendMessageRequest, UpdateMemberProfileRequest,
 };
-use nyar_ui_core::{AppState, ConnectionState, Tone};
+use nyar_ui_core::{
+    AppState, CommandId, ConnectionState, FilterMenuLevel, PaletteAction, PaletteContext, Tone,
+    apply_filter_to_query, build_palette_items, detect_typed_filter_prefix,
+};
 
 use crate::message::{
-    AuthMode, CenterView, ComposerPopover, DeleteChannelTarget, Flags, LoginStep, MenuAnchor,
-    Message, PendingMessage, PendingSendStatus, RailTab, RightView, ThemeMode, WorkspaceProfile,
-    default_workspaces,
+    AuthMode, CenterView, ComposerPopover, DeleteChannelTarget, Flags, KeyShortcut, LoginStep,
+    MenuAnchor, Message, PendingMessage, PendingSendStatus, RailTab, RightView, ThemeMode,
+    WorkspaceProfile, default_workspaces,
 };
 use crate::widgets::composer::{active_mention_query, view_composer};
 use crate::widgets::live_card::{view_compact_card_chip, view_full_live_card};
@@ -46,6 +52,10 @@ use crate::widgets::panels::{
 use crate::widgets::popup::{PopupPlacement, anchored_popup, popup_card};
 use crate::widgets::resize::{
     SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebar_resize_handle,
+};
+use crate::widgets::search::{
+    SEARCH_PAGE_SIZE, SEARCH_PANEL_WIDTH, SearchUiState, build_filter_menu_options,
+    view_header_search_controls, view_palette_modal, view_search_right_panel,
 };
 use crate::widgets::{
     BtnKind, SVG_SEND, SVG_SIDEBAR, SVG_USERS, TOKENS, alpha, colored_caption, elevated_box,
@@ -100,6 +110,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial_draft = std::env::var("NYAR_DRAFT").unwrap_or_default();
     let open_demo_context_menu = std::env::var("NYAR_CONTEXT_MENU").as_deref() == Ok("1");
     let open_demo_profile_menu = std::env::var("NYAR_PROFILE_MENU").as_deref() == Ok("1");
+    let initial_search_query = std::env::var("NYAR_OPEN_SEARCH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let open_palette = std::env::var("NYAR_OPEN_PALETTE").as_deref() == Ok("1");
+    let open_filter_menu = std::env::var("NYAR_OPEN_FILTER_MENU").as_deref() == Ok("1");
 
     cosmic::app::run::<App>(
         settings,
@@ -115,6 +131,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             initial_draft,
             open_demo_context_menu,
             open_demo_profile_menu,
+            initial_search_query,
+            open_palette,
+            open_filter_menu,
         },
     )?;
     Ok(())
@@ -172,11 +191,10 @@ struct App {
     pending_messages: Vec<PendingMessage>,
     channel_menu_open: bool,
     confirm_delete_channel: Option<DeleteChannelTarget>,
-    search_query: String,
-    search_submitted_query: Option<String>,
-    search_results: Vec<SearchHit>,
-    search_loading: bool,
-    search_error: Option<String>,
+    search: SearchUiState,
+    initial_search_query: Option<String>,
+    initial_open_palette: bool,
+    initial_open_filter_menu: bool,
     highlighted_message_id: Option<EntityId>,
     message_list_scroll_id: widget::Id,
     theme_mode: ThemeMode,
@@ -308,11 +326,10 @@ impl cosmic::Application for App {
                 pending_messages: Vec::new(),
                 channel_menu_open: false,
                 confirm_delete_channel: None,
-                search_query: String::new(),
-                search_submitted_query: None,
-                search_results: Vec::new(),
-                search_loading: false,
-                search_error: None,
+                search: SearchUiState::default(),
+                initial_search_query: flags.initial_search_query,
+                initial_open_palette: flags.open_palette,
+                initial_open_filter_menu: flags.open_filter_menu,
                 highlighted_message_id: None,
                 message_list_scroll_id: widget::Id::new("channel-message-list"),
                 theme_mode: ThemeMode::System,
@@ -623,6 +640,18 @@ impl cosmic::Application for App {
                 if let Some(channel_id) = self.state.active_channel_id {
                     tasks.push(self.fetch_messages_task(channel_id));
                 }
+                if let Some(q) = self.initial_search_query.take() {
+                    self.search.query = q;
+                    self.search.sync_date_inputs_from_query();
+                    self.right_view = RightView::Search;
+                    tasks.push(self.run_search_task(false));
+                } else if self.initial_open_palette {
+                    self.initial_open_palette = false;
+                    self.search.palette_open = true;
+                } else if self.initial_open_filter_menu {
+                    self.initial_open_filter_menu = false;
+                    self.search.filter_menu_open = true;
+                }
                 return Task::batch(tasks);
             }
             Message::WorkspaceLoaded {
@@ -650,6 +679,18 @@ impl cosmic::Application for App {
                 ];
                 if let Some(channel_id) = self.state.active_channel_id {
                     tasks.push(self.fetch_messages_task(channel_id));
+                }
+                if let Some(q) = self.initial_search_query.take() {
+                    self.search.query = q;
+                    self.search.sync_date_inputs_from_query();
+                    self.right_view = RightView::Search;
+                    tasks.push(self.run_search_task(false));
+                } else if self.initial_open_palette {
+                    self.initial_open_palette = false;
+                    self.search.palette_open = true;
+                } else if self.initial_open_filter_menu {
+                    self.initial_open_filter_menu = false;
+                    self.search.filter_menu_open = true;
                 }
                 return Task::batch(tasks);
             }
@@ -996,19 +1037,172 @@ impl cosmic::Application for App {
                     body,
                 );
             }
-            Message::ToggleSearch => {
+            Message::OpenPalette(initial) => {
                 if self.show_login {
                     return Task::none();
                 }
                 self.channel_menu_open = false;
-                if self.center_view == CenterView::Search {
-                    self.center_view = CenterView::Channel;
-                } else {
-                    self.save_active_thread_draft();
-                    self.center_view = CenterView::Search;
-                    self.context_menu = None;
-                    self.composer_popover = ComposerPopover::None;
+                self.search.filter_menu_open = false;
+                self.context_menu = None;
+                self.composer_popover = ComposerPopover::None;
+                if self.search.palette_open && initial.is_empty() && self.search.palette_query.is_empty() {
+                    self.search.palette_open = false;
+                    self.search.palette_confirm_cmd = None;
+                    return Task::none();
                 }
+                self.search.palette_open = true;
+                self.search.palette_query = initial;
+                self.search.palette_selected_idx = 0;
+                self.search.palette_confirm_cmd = None;
+                return widget::text_input::focus(self.search.palette_input_id.clone());
+            }
+            Message::ClosePalette => {
+                self.search.palette_open = false;
+                self.search.palette_confirm_cmd = None;
+            }
+            Message::PaletteQueryChanged(q) => {
+                self.search.palette_query = q;
+                self.search.palette_selected_idx = 0;
+                self.search.palette_confirm_cmd = None;
+            }
+            Message::PaletteMoveSelection(delta) => {
+                let (_, items) = self.palette_items_for_state();
+                if !items.is_empty() {
+                    let len = items.len() as isize;
+                    self.search.palette_selected_idx =
+                        ((self.search.palette_selected_idx as isize + delta).rem_euclid(len))
+                            as usize;
+                }
+            }
+            Message::PaletteActivateSelected => {
+                if let Some(cmd) = self.search.palette_confirm_cmd.take() {
+                    self.search.palette_open = false;
+                    return self.execute_palette_command(cmd);
+                }
+                return self.activate_palette_index(self.search.palette_selected_idx);
+            }
+            Message::PaletteActivateIndex(idx) => {
+                self.search.palette_selected_idx = idx;
+                return self.activate_palette_index(idx);
+            }
+            Message::PaletteConfirmCommand => {
+                if let Some(cmd) = self.search.palette_confirm_cmd.take() {
+                    self.search.palette_open = false;
+                    return self.execute_palette_command(cmd);
+                }
+            }
+            Message::PaletteCancelConfirm => {
+                self.search.palette_confirm_cmd = None;
+            }
+            Message::OpenSearchPanel(opt_query) => {
+                if self.show_login {
+                    return Task::none();
+                }
+                self.channel_menu_open = false;
+                self.search.palette_open = false;
+                self.search.filter_menu_open = false;
+                if self.right_view != RightView::Search {
+                    self.search.origin_channel_id = self.state.active_channel_id;
+                    self.search.origin_highlighted_id = self.highlighted_message_id;
+                }
+                if let Some(q) = opt_query {
+                    self.search.query = q;
+                    self.search.sync_date_inputs_from_query();
+                }
+                self.right_view = RightView::Search;
+                let focus_task = widget::text_input::focus(self.search.header_input_id.clone());
+                if !self.search.query.trim().is_empty() {
+                    return Task::batch(vec![focus_task, self.run_search_task(false)]);
+                }
+                return focus_task;
+            }
+            Message::CloseSearchPanel => {
+                if self.right_view == RightView::Search {
+                    self.search.saved_query = self.search.query.clone();
+                    self.search.saved_selected_id = self
+                        .search
+                        .results
+                        .get(self.search.selected_idx)
+                        .map(|h| h.id);
+                    self.right_view = RightView::Hidden;
+                    self.search.filter_menu_open = false;
+                    if let Some(orig_ch) = self.search.origin_channel_id.take() {
+                        if self.state.active_channel_id != Some(orig_ch) {
+                            self.switch_to_channel(orig_ch);
+                            self.highlighted_message_id = self.search.origin_highlighted_id.take();
+                            return self.fetch_messages_task(orig_ch);
+                        }
+                        self.highlighted_message_id = self.search.origin_highlighted_id.take();
+                    }
+                }
+            }
+            Message::ReopenSavedSearch => {
+                if !self.search.saved_query.is_empty() {
+                    let q = self.search.saved_query.clone();
+                    self.search.origin_channel_id = self.state.active_channel_id;
+                    self.search.origin_highlighted_id = self.highlighted_message_id;
+                    self.search.query = q;
+                    self.search.sync_date_inputs_from_query();
+                    self.right_view = RightView::Search;
+                    return self.run_search_task(false);
+                }
+            }
+            Message::ToggleSearchFilterMenu => {
+                self.search.filter_menu_open = !self.search.filter_menu_open;
+                if self.search.filter_menu_open {
+                    self.search.filter_menu_level = FilterMenuLevel::Root;
+                    self.search.filter_menu_prefix.clear();
+                    self.search.filter_menu_cursor = None;
+                    return widget::text_input::focus(self.search.header_input_id.clone());
+                }
+            }
+            Message::CloseSearchFilterMenu => {
+                self.search.filter_menu_open = false;
+                self.search.filter_menu_cursor = None;
+            }
+            Message::SearchFilterMenuNavigate(level) => {
+                self.search.filter_menu_open = true;
+                self.search.filter_menu_level = level;
+                self.search.filter_menu_prefix.clear();
+                self.search.filter_menu_cursor = None;
+            }
+            Message::SearchFilterMenuMove(delta) => {
+                let apps = self.collect_known_apps();
+                let opts = build_filter_menu_options(
+                    &self.search,
+                    &self.state.channels,
+                    &self.workspace_members,
+                    &apps,
+                );
+                if !opts.is_empty() {
+                    let len = opts.len() as isize;
+                    let next = match self.search.filter_menu_cursor {
+                        None => {
+                            if delta >= 0 {
+                                0
+                            } else {
+                                (len - 1) as usize
+                            }
+                        }
+                        Some(cur) => ((cur as isize + delta).rem_euclid(len)) as usize,
+                    };
+                    self.search.filter_menu_cursor = Some(next);
+                }
+            }
+            Message::SearchFilterMenuActivate => {
+                let apps = self.collect_known_apps();
+                let opts = build_filter_menu_options(
+                    &self.search,
+                    &self.state.channels,
+                    &self.workspace_members,
+                    &apps,
+                );
+                if let Some(cur) = self.search.filter_menu_cursor
+                    && let Some(opt) = opts.get(cur)
+                {
+                    return self.update(opt.message.clone());
+                }
+                return self.update(Message::SubmitSearch);
             }
             Message::OpenSettings => {
                 self.save_active_thread_draft();
@@ -1185,67 +1379,342 @@ impl cosmic::Application for App {
                 });
             }
             Message::SearchQueryChanged(q) => {
-                self.search_query = q;
-                if self.search_submitted_query.as_deref() != Some(self.search_query.trim()) {
-                    self.search_results.clear();
-                    self.search_submitted_query = None;
-                    self.search_error = None;
-                    self.search_loading = false;
+                self.search.query = q;
+                self.search.sync_date_inputs_from_query();
+                if let Some((key, prefix)) = detect_typed_filter_prefix(&self.search.query) {
+                    self.search.filter_menu_open = true;
+                    self.search.filter_menu_level = FilterMenuLevel::Values(key);
+                    self.search.filter_menu_prefix = prefix;
+                    self.search.filter_menu_cursor = None;
+                } else if self.search.filter_menu_open {
+                    self.search.filter_menu_level = FilterMenuLevel::Root;
+                    self.search.filter_menu_prefix.clear();
+                    self.search.filter_menu_cursor = None;
                 }
+                if self.right_view == RightView::Search && self.search.query.trim().is_empty() {
+                    self.search.results.clear();
+                    self.search.total = 0;
+                    self.search.has_more = false;
+                    self.search.submitted_query = None;
+                    self.search.error = None;
+                }
+            }
+            Message::SearchClearQuery => {
+                self.search.query.clear();
+                self.search.after_input.clear();
+                self.search.before_input.clear();
+                self.search.results.clear();
+                self.search.total = 0;
+                self.search.has_more = false;
+                self.search.submitted_query = None;
+                self.search.error = None;
+                self.search.filter_menu_open = true;
+                self.search.filter_menu_level = FilterMenuLevel::Root;
+                self.search.filter_menu_prefix.clear();
+                return widget::text_input::focus(self.search.header_input_id.clone());
+            }
+            Message::SearchClearFilters => {
+                let parsed = ParsedSearchQuery::parse(&self.search.query);
+                self.search.query = parsed.terms.join(" ");
+                self.search.after_input.clear();
+                self.search.before_input.clear();
+                self.search.extra_filters_open = false;
+                if self.right_view == RightView::Search && !self.search.query.trim().is_empty() {
+                    return self.run_search_task(false);
+                }
+                self.search.results.clear();
+                self.search.total = 0;
+                self.search.has_more = false;
+            }
+            Message::ToggleSearchExtraFilters => {
+                self.search.extra_filters_open = !self.search.extra_filters_open;
+            }
+            Message::SearchAfterDateChanged(val) => {
+                self.search.after_input = val.clone();
+                if val.trim().is_empty() || chrono::NaiveDate::parse_from_str(val.trim(), "%Y-%m-%d").is_ok() {
+                    let next_q = apply_filter_to_query(
+                        &self.search.query,
+                        "after",
+                        (!val.trim().is_empty()).then_some(val.trim()),
+                    );
+                    self.search.query = next_q;
+                    if self.right_view == RightView::Search {
+                        return self.run_search_task(false);
+                    }
+                }
+            }
+            Message::SearchBeforeDateChanged(val) => {
+                self.search.before_input = val.clone();
+                if val.trim().is_empty() || chrono::NaiveDate::parse_from_str(val.trim(), "%Y-%m-%d").is_ok() {
+                    let next_q = apply_filter_to_query(
+                        &self.search.query,
+                        "before",
+                        (!val.trim().is_empty()).then_some(val.trim()),
+                    );
+                    self.search.query = next_q;
+                    if self.right_view == RightView::Search {
+                        return self.run_search_task(false);
+                    }
+                }
+            }
+            Message::SearchSortChanged(sort) => {
+                self.search.sort = sort;
+                if self.right_view == RightView::Search && !self.search.query.trim().is_empty() {
+                    return self.run_search_task(false);
+                }
+            }
+            Message::SearchApplyFilter {
+                key,
+                value,
+                from_dropdown,
+            } => {
+                let is_range = key == "last" && value.as_deref() == Some("range");
+                let updated = apply_filter_to_query(&self.search.query, &key, value.as_deref());
+                self.search.query = if from_dropdown && !is_range && !updated.is_empty() {
+                    format!("{updated} ")
+                } else {
+                    updated
+                };
+                self.search.sync_date_inputs_from_query();
+                if from_dropdown && !is_range {
+                    self.search.filter_menu_open = true;
+                    self.search.filter_menu_level = FilterMenuLevel::Root;
+                    self.search.filter_menu_prefix.clear();
+                    self.search.filter_menu_cursor = None;
+                    return widget::text_input::focus(self.search.header_input_id.clone());
+                }
+                self.search.filter_menu_open = false;
+                if self.right_view != RightView::Search {
+                    self.search.origin_channel_id = self.state.active_channel_id;
+                    self.search.origin_highlighted_id = self.highlighted_message_id;
+                    self.right_view = RightView::Search;
+                }
+                return self.run_search_task(false);
             }
             Message::SubmitSearch => {
-                let q = self.search_query.trim().to_string();
+                self.search.filter_menu_open = false;
+                self.search.palette_open = false;
+                let q = self.search.query.trim().to_string();
                 if q.is_empty() {
-                    self.search_results.clear();
-                    self.search_submitted_query = None;
-                    self.search_error = None;
-                    self.search_loading = false;
+                    self.search.results.clear();
+                    self.search.total = 0;
+                    self.search.has_more = false;
+                    self.search.submitted_query = None;
+                    self.search.error = None;
+                    self.search.loading = false;
                     return Task::none();
                 }
-                let Some(ws_id) = self
-                    .workspaces
-                    .get(self.active_workspace_idx)
-                    .and_then(|w| w.id)
-                else {
-                    return Task::none();
-                };
-                self.search_loading = true;
-                self.search_error = None;
-                let client = self.client.clone();
-                let query_for_cb = q.clone();
-                return Task::perform(
-                    async move {
-                        client
-                            .search_messages(ws_id, &q, 25)
-                            .await
-                            .map_err(|e| humanize_client_error(&e))
-                    },
-                    move |result| {
-                        cosmic::Action::App(Message::SearchResultsLoaded {
-                            query: query_for_cb.clone(),
-                            result,
-                        })
-                    },
-                );
+                if self.right_view != RightView::Search {
+                    self.search.origin_channel_id = self.state.active_channel_id;
+                    self.search.origin_highlighted_id = self.highlighted_message_id;
+                    self.right_view = RightView::Search;
+                }
+                return self.run_search_task(false);
             }
-            Message::SearchResultsLoaded { query, result } => {
-                if query != self.search_query.trim() {
+            Message::SearchLoadMore => {
+                if self.search.has_more && !self.search.loading && !self.search.loading_more {
+                    return self.run_search_task(true);
+                }
+            }
+            Message::SearchResultsLoaded {
+                query,
+                sort,
+                append,
+                result,
+                local_only,
+            } => {
+                if query != self.search.query.trim() || sort != self.search.sort {
                     return Task::none();
                 }
-                self.search_loading = false;
+                self.search.loading = false;
+                self.search.loading_more = false;
+                self.search.local_only_fallback = local_only;
                 match result {
-                    Ok(hits) => {
-                        self.search_submitted_query = Some(query);
-                        self.search_results = hits;
-                        self.search_error = None;
+                    Ok(server_page) => {
+                        let offset = if append { self.search.results.len() } else { 0 };
+                        let local_page = self.local_cache.as_ref().and_then(|cache| {
+                            let req = SearchRequest {
+                                raw_query: query.clone(),
+                                sort,
+                                limit: SEARCH_PAGE_SIZE,
+                                offset,
+                                allowed_channel_ids: None,
+                            };
+                            cache.search_local(&req).ok()
+                        });
+                        let merged = if local_only {
+                            server_page
+                        } else {
+                            merge_search_pages(
+                                Some(server_page),
+                                local_page,
+                                sort,
+                                SEARCH_PAGE_SIZE,
+                                offset,
+                            )
+                        };
+                        self.search.submitted_query = Some(query.clone());
+                        self.search.saved_query = query;
+                        self.search.error = None;
+                        self.search.total = merged.total;
+                        self.search.has_more = merged.has_more;
+                        if append {
+                            for h in merged.hits {
+                                if !self
+                                    .search
+                                    .results
+                                    .iter()
+                                    .any(|e| e.kind == h.kind && e.id == h.id)
+                                {
+                                    self.search.results.push(h);
+                                }
+                            }
+                        } else {
+                            self.search.results = merged.hits;
+                            self.search.selected_idx = self
+                                .search
+                                .saved_selected_id
+                                .and_then(|sid| self.search.results.iter().position(|h| h.id == sid))
+                                .unwrap_or(0);
+                        }
                     }
                     Err(err) => {
-                        self.search_submitted_query = Some(query);
-                        self.search_results.clear();
-                        self.search_error = Some(err);
+                        // Offline / server unavailable fallback: try local encrypted SQLCipher FTS5 cache.
+                        if !local_only
+                            && let Some(ref cache) = self.local_cache
+                            && let Ok(local_page) = cache.search_local(&SearchRequest {
+                                raw_query: query.clone(),
+                                sort,
+                                limit: SEARCH_PAGE_SIZE,
+                                offset: 0,
+                                allowed_channel_ids: None,
+                            })
+                        {
+                            self.search.submitted_query = Some(query.clone());
+                            self.search.saved_query = query;
+                            self.search.results = local_page.hits;
+                            self.search.total = local_page.total;
+                            self.search.has_more = local_page.has_more;
+                            self.search.selected_idx = 0;
+                            self.search.error = None;
+                            self.search.local_only_fallback = true;
+                            return Task::none();
+                        }
+                        self.search.submitted_query = Some(query);
+                        self.search.results.clear();
+                        self.search.total = 0;
+                        self.search.has_more = false;
+                        self.search.error = Some(err);
                     }
                 }
             }
+            Message::SearchSelectHit(idx) => {
+                if idx < self.search.results.len() {
+                    self.search.selected_idx = idx;
+                    let hit = self.search.results[idx].clone();
+                    self.search.saved_selected_id = Some(hit.id);
+                    if hit.kind == SearchHitKind::Message {
+                        return self.preview_message_hit(hit.channel_id, hit.id);
+                    }
+                }
+            }
+            Message::SearchMoveSelection(delta) => {
+                if !self.search.results.is_empty() {
+                    let len = self.search.results.len() as isize;
+                    let next =
+                        ((self.search.selected_idx as isize + delta).rem_euclid(len)) as usize;
+                    return self.update(Message::SearchSelectHit(next));
+                }
+            }
+            Message::SearchOpenHit(idx) => {
+                if let Some(hit) = self.search.results.get(idx).cloned() {
+                    self.search.saved_query = self.search.query.clone();
+                    self.search.saved_selected_id = Some(hit.id);
+                    self.search.origin_channel_id = None;
+                    self.search.origin_highlighted_id = None;
+                    self.right_view = RightView::Hidden;
+                    if hit.kind == SearchHitKind::Card
+                        && let Some(entity_key) = hit.entity_key
+                    {
+                        return self.update(Message::OpenCardRoom {
+                            channel_id: hit.channel_id,
+                            entity_key,
+                            title: hit.snippet,
+                        });
+                    }
+                    return self.update(Message::JumpToMessage {
+                        channel_id: hit.channel_id,
+                        message_id: hit.id,
+                    });
+                }
+            }
+            Message::SearchOpenSelected => {
+                return self.update(Message::SearchOpenHit(self.search.selected_idx));
+            }
+            Message::KeyShortcut(sc) => match sc {
+                KeyShortcut::Palette => return self.update(Message::OpenPalette(String::new())),
+                KeyShortcut::ToggleSidebar => return self.update(Message::ToggleSidebar),
+                KeyShortcut::FindAll => return self.update(Message::OpenSearchPanel(None)),
+                KeyShortcut::FindInChannel => {
+                    let q = self
+                        .state
+                        .active_channel()
+                        .map(|c| format!("in:{} ", c.name));
+                    return self.update(Message::OpenSearchPanel(q));
+                }
+                KeyShortcut::Escape => {
+                    if self.confirm_delete_channel.is_some() {
+                        return self.update(Message::CancelDeleteChannel);
+                    }
+                    if self.search.palette_open {
+                        if self.search.palette_confirm_cmd.is_some() {
+                            return self.update(Message::PaletteCancelConfirm);
+                        }
+                        return self.update(Message::ClosePalette);
+                    }
+                    if self.search.filter_menu_open {
+                        if self.search.filter_menu_level != FilterMenuLevel::Root {
+                            return self.update(Message::SearchFilterMenuNavigate(
+                                FilterMenuLevel::Root,
+                            ));
+                        }
+                        return self.update(Message::CloseSearchFilterMenu);
+                    }
+                    if self.right_view == RightView::Search {
+                        return self.update(Message::CloseSearchPanel);
+                    }
+                    if self.right_view != RightView::Hidden && self.should_overlay_right_panel() {
+                        return self.update(Message::CloseRightPanel);
+                    }
+                }
+                KeyShortcut::ArrowDown => {
+                    if self.search.palette_open {
+                        return self.update(Message::PaletteMoveSelection(1));
+                    }
+                    if self.search.filter_menu_open {
+                        return self.update(Message::SearchFilterMenuMove(1));
+                    }
+                    if self.right_view == RightView::Search {
+                        return self.update(Message::SearchMoveSelection(1));
+                    }
+                }
+                KeyShortcut::ArrowUp => {
+                    if self.search.palette_open {
+                        return self.update(Message::PaletteMoveSelection(-1));
+                    }
+                    if self.search.filter_menu_open {
+                        return self.update(Message::SearchFilterMenuMove(-1));
+                    }
+                    if self.right_view == RightView::Search {
+                        return self.update(Message::SearchMoveSelection(-1));
+                    }
+                }
+                KeyShortcut::Enter => {
+                    if self.search.filter_menu_open && self.search.filter_menu_cursor.is_some() {
+                        return self.update(Message::SearchFilterMenuActivate);
+                    }
+                }
+            },
             Message::JumpToMessage {
                 channel_id,
                 message_id,
@@ -1261,7 +1730,10 @@ impl cosmic::Application for App {
                 self.context_menu = None;
                 self.toast = None;
                 let scroll_task = self.scroll_to_highlighted_message_task();
-                return Task::batch(vec![scroll_task, self.fetch_messages_task(channel_id)]);
+                return Task::batch(vec![
+                    scroll_task,
+                    self.fetch_messages_around_task(channel_id, message_id),
+                ]);
             }
             Message::BackToChannel => {
                 self.save_active_thread_draft();
@@ -1288,6 +1760,10 @@ impl cosmic::Application for App {
                     self.self_profile_menu_open = false;
                     self.context_menu = None;
                     self.toast = None;
+                    self.search.reset_for_workspace_switch();
+                    if self.right_view == RightView::Search {
+                        self.right_view = RightView::Hidden;
+                    }
                     if let Some(ws_id) = self.workspaces[idx].id {
                         return load_workspace_task(self.client.clone(), ws_id);
                     }
@@ -1940,86 +2416,51 @@ impl cosmic::Application for App {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        let right_overlay_open =
-            self.right_view != RightView::Hidden && self.should_overlay_right_panel();
-        if self.confirm_delete_channel.is_some() {
-            cosmic::iced::event::listen_with(|event, _status, _id| {
-                if let cosmic::iced::Event::Window(window::Event::Resized(size)) = event {
-                    return Some(Message::WindowResized(size.width));
+        cosmic::iced::event::listen_with(|event, _status, _id| {
+            if let cosmic::iced::Event::Window(window::Event::Resized(size)) = event {
+                return Some(Message::WindowResized(size.width));
+            }
+            let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                ..
+            }) = event
+            else {
+                return None;
+            };
+
+            if modifiers.command() {
+                if matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("k")) {
+                    return Some(Message::KeyShortcut(KeyShortcut::Palette));
                 }
-                if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key,
-                    modifiers,
-                    ..
-                }) = event
-                {
-                    if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
-                        return Some(Message::CancelDeleteChannel);
-                    }
-                    if modifiers.command()
-                        && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("k"))
-                    {
-                        return Some(Message::ToggleSearch);
-                    }
-                    if modifiers.command()
-                        && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("b"))
-                    {
-                        return Some(Message::ToggleSidebar);
-                    }
+                if matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("b")) {
+                    return Some(Message::KeyShortcut(KeyShortcut::ToggleSidebar));
                 }
-                None
-            })
-        } else if right_overlay_open {
-            cosmic::iced::event::listen_with(|event, _status, _id| {
-                if let cosmic::iced::Event::Window(window::Event::Resized(size)) = event {
-                    return Some(Message::WindowResized(size.width));
+                if matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("f")) {
+                    return Some(Message::KeyShortcut(if modifiers.shift() {
+                        KeyShortcut::FindAll
+                    } else {
+                        KeyShortcut::FindInChannel
+                    }));
                 }
-                if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key,
-                    modifiers,
-                    ..
-                }) = event
-                {
-                    if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
-                        return Some(Message::CloseRightPanel);
-                    }
-                    if modifiers.command()
-                        && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("k"))
-                    {
-                        return Some(Message::ToggleSearch);
-                    }
-                    if modifiers.command()
-                        && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("b"))
-                    {
-                        return Some(Message::ToggleSidebar);
-                    }
+            }
+
+            match key {
+                keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                    Some(Message::KeyShortcut(KeyShortcut::Escape))
                 }
-                None
-            })
-        } else {
-            cosmic::iced::event::listen_with(|event, _status, _id| {
-                if let cosmic::iced::Event::Window(window::Event::Resized(size)) = event {
-                    return Some(Message::WindowResized(size.width));
+                keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                    Some(Message::KeyShortcut(KeyShortcut::ArrowDown))
                 }
-                if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key,
-                    modifiers,
-                    ..
-                }) = event
-                    && modifiers.command()
-                {
-                    if matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("k"))
-                    {
-                        return Some(Message::ToggleSearch);
-                    }
-                    if matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("b"))
-                    {
-                        return Some(Message::ToggleSidebar);
-                    }
+                keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                    Some(Message::KeyShortcut(KeyShortcut::ArrowUp))
                 }
-                None
-            })
-        }
+                keyboard::Key::Named(keyboard::key::Named::Enter) => {
+                    Some(Message::KeyShortcut(KeyShortcut::Enter))
+                }
+                _ => None,
+            }
+        })
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
@@ -2041,13 +2482,24 @@ impl cosmic::Application for App {
         );
         let center = self.view_center();
         let right_as_overlay = self.should_overlay_right_panel();
-        let right_panel = view_right_panel(
-            &self.right_view,
-            &self.workspace_members,
-            &self.invite_handle_input,
-            &self.avatar_cache,
-            right_as_overlay,
-        );
+        let known_apps = self.collect_known_apps();
+        let right_panel = if self.right_view == RightView::Search {
+            Some(view_search_right_panel(
+                &self.search,
+                &self.state.channels,
+                &self.workspace_members,
+                &known_apps,
+                right_as_overlay,
+            ))
+        } else {
+            view_right_panel(
+                &self.right_view,
+                &self.workspace_members,
+                &self.invite_handle_input,
+                &self.avatar_cache,
+                right_as_overlay,
+            )
+        };
 
         let mut panes = vec![rail, v_hairline()];
         if !self.sidebar_collapsed {
@@ -2119,6 +2571,15 @@ impl cosmic::Application for App {
                 .into();
         }
 
+        if self.search.palette_open {
+            let (mode, items) = self.palette_items_for_state();
+            let modal = view_palette_modal(&self.search, mode, items);
+            root = cosmic::iced::widget::stack![root, modal]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
         if let Some(ref target) = self.confirm_delete_channel {
             let modal = self.view_delete_channel_modal(target);
             cosmic::iced::widget::stack![root, modal]
@@ -2180,15 +2641,245 @@ impl App {
     }
 
     fn should_overlay_right_panel(&self) -> bool {
+        let panel_w = if self.right_view == RightView::Search {
+            SEARCH_PANEL_WIDTH
+        } else {
+            RIGHT_PANEL_WIDTH
+        };
         let docked_center =
-            self.window_width - RAIL_WIDTH - self.effective_sidebar_width() - RIGHT_PANEL_WIDTH;
+            self.window_width - RAIL_WIDTH - self.effective_sidebar_width() - panel_w;
         docked_center < MIN_CENTER_DOCKED_WIDTH
+    }
+
+    fn collect_known_apps(&self) -> Vec<(String, Option<String>)> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut apps: Vec<(String, Option<String>)> = Vec::new();
+        for msg in self.state.active_messages() {
+            if let ActorRef::App { name, category, .. } = &msg.author
+                && seen.insert(name.to_ascii_lowercase())
+            {
+                apps.push((name.clone(), category.clone()));
+            }
+        }
+        for entry in self.state.all_cards() {
+            let (app_name, cat) = nyar_core::infer_card_app(&entry.card.entity_key);
+            if seen.insert(app_name.to_ascii_lowercase()) {
+                apps.push((app_name.to_string(), cat.map(ToString::to_string)));
+            }
+        }
+        apps
+    }
+
+    fn palette_items_for_state(&self) -> (nyar_ui_core::PaletteMode, Vec<nyar_ui_core::PaletteItem>) {
+        let members: Vec<(String, String)> = self
+            .workspace_members
+            .iter()
+            .map(|m| (m.effective_handle().to_string(), m.display_name.clone()))
+            .collect();
+        let apps = self.collect_known_apps();
+        let card_entries = self.state.all_cards();
+        let cards: Vec<&nyar_core::LiveCard> = card_entries.iter().map(|e| &e.card).collect();
+        let ctx = PaletteContext {
+            channels: &self.state.channels,
+            active_channel_name: self.state.active_channel().map(|c| c.name.as_str()),
+            members: &members,
+            apps: &apps,
+            cards: &cards,
+            can_delete_active_channel: self.state.channels.len() > 1,
+        };
+        build_palette_items(&self.search.palette_query, &ctx)
+    }
+
+    fn activate_palette_index(&mut self, idx: usize) -> Task<Message> {
+        let (_, items) = self.palette_items_for_state();
+        let Some(item) = items.get(idx).cloned() else {
+            return Task::none();
+        };
+        match item.action {
+            PaletteAction::Channel { id, .. } => {
+                self.search.palette_open = false;
+                self.update(Message::SelectChannel(id))
+            }
+            PaletteAction::Person { handle } => {
+                self.search.palette_open = false;
+                self.update(Message::OpenProfile(handle))
+            }
+            PaletteAction::App { name } => {
+                self.search.palette_open = false;
+                self.update(Message::OpenSearchPanel(Some(format!("app:{name}"))))
+            }
+            PaletteAction::LiveCard {
+                channel_id,
+                entity_key,
+                title,
+            } => {
+                self.search.palette_open = false;
+                self.update(Message::OpenCardRoom {
+                    channel_id,
+                    entity_key,
+                    title,
+                })
+            }
+            PaletteAction::BrowseCommands => {
+                self.search.palette_query = "> ".into();
+                self.search.palette_selected_idx = 0;
+                widget::text_input::focus(self.search.palette_input_id.clone())
+            }
+            PaletteAction::SearchHistory { query } => {
+                self.search.palette_open = false;
+                self.update(Message::OpenSearchPanel(Some(query)))
+            }
+            PaletteAction::Command {
+                id,
+                requires_confirm,
+            } => {
+                if requires_confirm {
+                    self.search.palette_confirm_cmd = Some(id);
+                    return Task::none();
+                }
+                self.search.palette_open = false;
+                self.execute_palette_command(id)
+            }
+        }
+    }
+
+    fn execute_palette_command(&mut self, cmd: CommandId) -> Task<Message> {
+        match cmd {
+            CommandId::SearchActiveChannel => {
+                let q = self
+                    .state
+                    .active_channel()
+                    .map(|c| format!("in:{} ", c.name))
+                    .unwrap_or_default();
+                self.update(Message::OpenSearchPanel(Some(q)))
+            }
+            CommandId::SearchAllMessages => self.update(Message::OpenSearchPanel(Some(String::new()))),
+            CommandId::SearchLiveCards => {
+                self.update(Message::OpenSearchPanel(Some("type:card".into())))
+            }
+            CommandId::SearchCiUpdates => {
+                self.update(Message::OpenSearchPanel(Some("category:ci last:1y".into())))
+            }
+            CommandId::ToggleSidebar => self.update(Message::ToggleSidebar),
+            CommandId::ToggleMembers => self.update(Message::ToggleMembersPanel),
+            CommandId::CreateChannel => self.update(Message::ToggleCreateChannel),
+            CommandId::OpenSettings => self.update(Message::OpenSettings),
+            CommandId::DeleteActiveChannel => self.update(Message::RequestDeleteActiveChannel),
+        }
+    }
+
+    fn run_search_task(&mut self, append: bool) -> Task<Message> {
+        let q = self.search.query.trim().to_string();
+        if q.is_empty() {
+            return Task::none();
+        }
+        let parsed = ParsedSearchQuery::parse(&q);
+        if let Err(err) = parsed.filters.date_bounds(chrono::Utc::now().date_naive()) {
+            self.search.loading = false;
+            self.search.loading_more = false;
+            self.search.results.clear();
+            self.search.total = 0;
+            self.search.has_more = false;
+            self.search.error = Some(err.to_string());
+            return Task::none();
+        }
+        let Some(ws_id) = self
+            .workspaces
+            .get(self.active_workspace_idx)
+            .and_then(|w| w.id)
+        else {
+            return Task::none();
+        };
+        let sort = self.search.sort;
+        let offset = if append { self.search.results.len() } else { 0 };
+        if append {
+            self.search.loading_more = true;
+        } else {
+            self.search.loading = true;
+            self.search.error = None;
+            self.search.local_only_fallback = false;
+        }
+        let client = self.client.clone();
+        let query_for_cb = q.clone();
+        Task::perform(
+            async move {
+                client
+                    .search(ws_id, &q, sort, SEARCH_PAGE_SIZE, offset)
+                    .await
+                    .map_err(|e| humanize_client_error(&e))
+            },
+            move |result| {
+                cosmic::Action::App(Message::SearchResultsLoaded {
+                    query: query_for_cb.clone(),
+                    sort,
+                    append,
+                    result,
+                    local_only: false,
+                })
+            },
+        )
+    }
+
+    fn preview_message_hit(&mut self, channel_id: EntityId, message_id: EntityId) -> Task<Message> {
+        if self.state.active_channel_id != Some(channel_id) {
+            self.switch_to_channel(channel_id);
+        }
+        self.highlighted_message_id = Some(message_id);
+        if self
+            .state
+            .active_messages()
+            .iter()
+            .any(|m| m.id == message_id)
+        {
+            return self.scroll_to_highlighted_message_task();
+        }
+        self.fetch_messages_around_task(channel_id, message_id)
+    }
+
+    fn fetch_messages_around_task(
+        &self,
+        channel_id: EntityId,
+        around_message_id: EntityId,
+    ) -> Task<Message> {
+        let Some(ws_id) = self
+            .workspaces
+            .get(self.active_workspace_idx)
+            .and_then(|w| w.id)
+        else {
+            return Task::none();
+        };
+        let client = self.client.clone();
+        Task::perform(
+            async move {
+                let messages = client
+                    .list_messages_around(ws_id, channel_id, around_message_id, 60)
+                    .await
+                    .map_err(|e| humanize_client_error(&e))?;
+                let reactions = client
+                    .list_channel_reactions(ws_id, channel_id)
+                    .await
+                    .unwrap_or_default();
+                Ok::<_, String>((messages, reactions))
+            },
+            move |res| match res {
+                Ok((messages, reactions)) => cosmic::Action::App(Message::MessagesLoaded {
+                    channel_id,
+                    messages,
+                    reactions,
+                }),
+                Err(err) => cosmic::Action::App(Message::Error(err)),
+            },
+        )
     }
 
     fn effective_center_width(&self) -> f32 {
         let right_w = if self.right_view != RightView::Hidden && !self.should_overlay_right_panel()
         {
-            RIGHT_PANEL_WIDTH
+            if self.right_view == RightView::Search {
+                SEARCH_PANEL_WIDTH
+            } else {
+                RIGHT_PANEL_WIDTH
+            }
         } else {
             0.0
         };
@@ -2485,7 +3176,6 @@ impl App {
     fn view_center(&self) -> Element<'_, Message> {
         let inner = match &self.center_view {
             CenterView::Channel => self.view_channel_center(),
-            CenterView::Search => self.view_search_center(),
             CenterView::Settings => self.view_settings_center(),
             CenterView::Thread {
                 thread_id,
@@ -2610,8 +3300,27 @@ impl App {
         let mut header_items: Vec<Element<'_, Message>> = vec![
             sidebar_toggle_btn.into(),
             title_slot.into(),
-            members_btn.into(),
         ];
+        if self.right_view != RightView::Search {
+            let active_ws_name = self
+                .workspaces
+                .get(self.active_workspace_idx)
+                .map(|w| w.name.as_str())
+                .unwrap_or("workspace");
+            let known_apps = self.collect_known_apps();
+            let compact_header = self.effective_center_width() < 640.0;
+            let search_controls = view_header_search_controls(
+                active_ws_name,
+                &self.search,
+                false,
+                compact_header,
+                &self.state.channels,
+                &self.workspace_members,
+                &known_apps,
+            );
+            header_items.push(search_controls);
+        }
+        header_items.push(members_btn.into());
         if self.state.channels.len() > 1 {
             let menu_open = self.channel_menu_open;
             let more_trigger = widget::button::custom(
@@ -2805,149 +3514,6 @@ impl App {
             col = col.push(edit_banner);
         }
         col.push(composer).into()
-    }
-
-    fn view_search_center(&self) -> Element<'_, Message> {
-        let header = widget::row::with_children(vec![
-            nyar_button("← Back", BtnKind::Subtle, Message::BackToChannel),
-            widget::text::title3("Search & Quick Jump").into(),
-            widget::space::horizontal().into(),
-            tone_pill("Ctrl+K", Tone::Muted),
-        ])
-        .spacing(12)
-        .align_y(Alignment::Center);
-
-        let search_bar = widget::row::with_children(vec![
-            widget::text_input(
-                "Jump to channel or search messages (Enter)...",
-                &self.search_query,
-            )
-            .on_input(Message::SearchQueryChanged)
-            .on_submit(|_| Message::SubmitSearch)
-            .width(Length::Fill)
-            .into(),
-            nyar_button(
-                if self.search_loading {
-                    "Searching..."
-                } else {
-                    "Search"
-                },
-                BtnKind::Primary,
-                Message::SubmitSearch,
-            ),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let q_lower = self.search_query.trim().to_lowercase();
-        let mut results_col = widget::column::with_capacity(24).spacing(8);
-
-        let matching_channels: Vec<_> = self
-            .state
-            .channels
-            .iter()
-            .filter(|c| q_lower.is_empty() || c.name.to_lowercase().contains(&q_lower))
-            .collect();
-        if !matching_channels.is_empty() {
-            results_col = results_col.push(muted_caption("CHANNELS"));
-            for ch in matching_channels {
-                let btn = widget::button::custom(
-                    widget::container(widget::text::body(format!("# {}", ch.name)).size(15))
-                        .width(Length::Fill)
-                        .padding([8, 12])
-                        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
-                )
-                .width(Length::Fill)
-                .padding(0)
-                .class(flat_hover_button_class(TOKENS.radius_sm))
-                .on_press(Message::SelectChannel(ch.id));
-                results_col = results_col.push(btn);
-            }
-        }
-
-        let trimmed_q = self.search_query.trim();
-        let has_current_results =
-            self.search_submitted_query.as_deref() == Some(trimmed_q) && !trimmed_q.is_empty();
-
-        if self.search_loading {
-            results_col = results_col.push(h_hairline());
-            results_col = results_col.push(muted_caption(&format!(
-                "Searching message history for \"{trimmed_q}\"…"
-            )));
-        } else if let Some(ref err) = self.search_error {
-            results_col = results_col.push(h_hairline());
-            results_col = results_col.push(colored_caption(
-                &format!("Search failed: {err}"),
-                to_color(TOKENS.danger),
-            ));
-        } else if has_current_results {
-            results_col = results_col.push(h_hairline());
-            if self.search_results.is_empty() {
-                results_col = results_col.push(muted_caption(&format!(
-                    "No messages matched \"{trimmed_q}\"."
-                )));
-            } else {
-                results_col = results_col.push(muted_caption(&format!(
-                    "MESSAGE MATCHES ({})",
-                    self.search_results.len()
-                )));
-                for hit in &self.search_results {
-                    let ch_label = self
-                        .state
-                        .channels
-                        .iter()
-                        .find(|c| c.id == hit.channel_id)
-                        .map(|c| format!("#{}", c.name))
-                        .unwrap_or_else(|| "#channel".into());
-                    let card = widget::column::with_children(vec![
-                        widget::row::with_children(vec![
-                            tone_caption(&hit.author_name, Tone::Brand),
-                            muted_caption(&ch_label),
-                            widget::space::horizontal().into(),
-                            muted_caption(&hit.created_at.format("%H:%M").to_string()),
-                        ])
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .into(),
-                        widget::text::body(hit.snippet.clone()).size(14).into(),
-                    ])
-                    .spacing(4);
-                    let btn = widget::button::custom(
-                        widget::container(card)
-                            .width(Length::Fill)
-                            .padding([10, 12])
-                            .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
-                    )
-                    .width(Length::Fill)
-                    .padding(0)
-                    .class(flat_hover_button_class(TOKENS.radius_sm))
-                    .on_press(Message::JumpToMessage {
-                        channel_id: hit.channel_id,
-                        message_id: hit.message_id,
-                    });
-                    results_col = results_col.push(btn);
-                }
-            }
-        } else if !q_lower.is_empty() {
-            results_col = results_col.push(h_hairline());
-            results_col = results_col.push(muted_caption(
-                "Press Enter or click Search to search message history.",
-            ));
-        }
-
-        widget::container(
-            widget::column::with_children(vec![
-                header.into(),
-                h_hairline(),
-                search_bar.into(),
-                widget::scrollable(results_col).height(Length::Fill).into(),
-            ])
-            .spacing(12),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding([0, 22])
-        .into()
     }
 
     fn sync_active_workspace_profile_from_members(&mut self) {

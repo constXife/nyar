@@ -1,4 +1,4 @@
-use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent};
+use nyar_core::{ActorRef, Attachment, ChannelKind, EntityId, MessageContent};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,4 +58,35 @@ pub struct UpdateMemberProfileRequest {
     pub nickname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_blob_sha256: Option<String>,
+}
+
+/// Request to initiate a two-phase file upload (`POST /v1/workspaces/{ws}/blobs/init`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitUploadRequest {
+    pub filename: String,
+    #[serde(default = "default_mime_type")]
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<EntityId>,
+    #[serde(default)]
+    pub encrypted: bool,
+}
+
+fn default_mime_type() -> String {
+    "application/octet-stream".to_string()
+}
+
+/// Response to `POST /v1/workspaces/{ws}/blobs/init`.
+/// When `already_exists` is `true`, the blob is already stored (deduplicated) and the client
+/// can skip the `PUT` + `/complete` steps and use `attachment` immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitUploadResponse {
+    pub attachment: Attachment,
+    pub already_exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
 }

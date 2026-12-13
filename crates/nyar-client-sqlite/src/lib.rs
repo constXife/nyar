@@ -1,8 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Utc};
-use nyar_core::{Channel, EntityId, LiveCard, Message, SearchHit};
+use nyar_core::{
+    Channel, EntityId, LiveCard, Message, SearchHit, SearchHitKind, SearchPage, SearchRequest,
+    SearchSort, card_matches_query, infer_card_app, message_matches_query,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -325,61 +328,159 @@ impl WorkspaceLocalCache {
         Ok(out)
     }
 
-    /// Local offline-first FTS5 search (works in airplane mode and over decrypted E2EE messages).
-    pub fn search_local(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<SearchHit>, LocalCacheError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let fts_query = trimmed
-            .split_whitespace()
-            .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let mut stmt = self.conn.prepare(
-            "SELECT message_id, channel_id, author_name, body, created_at
-             FROM messages_fts
-             WHERE messages_fts MATCH ?1
-             ORDER BY rank
-             LIMIT ?2",
-        )?;
-        let ws_id = self.workspace_id;
-        let rows = stmt.query_map(params![fts_query, limit as i64], |r| {
-            let msg_id_str: String = r.get(0)?;
-            let ch_id_str: String = r.get(1)?;
-            let author_name: String = r.get(2)?;
-            let snippet: String = r.get(3)?;
-            let created_str: String = r.get(4)?;
-            Ok((msg_id_str, ch_id_str, author_name, snippet, created_str))
-        })?;
-
-        let mut hits = Vec::new();
-        for row in rows {
-            let (msg_id_str, ch_id_str, author_name, snippet, created_str) = row?;
-            let Ok(message_id) = EntityId::from_str(&msg_id_str) else {
-                continue;
-            };
-            let Ok(channel_id) = EntityId::from_str(&ch_id_str) else {
-                continue;
-            };
-            let Ok(created_at) = DateTime::parse_from_rfc3339(&created_str) else {
-                continue;
-            };
-            hits.push(SearchHit {
-                message_id,
-                workspace_id: ws_id,
-                channel_id,
-                author_name,
-                snippet,
-                created_at: created_at.with_timezone(&Utc),
+    /// Local offline-first structured + FTS5 search (works in airplane mode and over decrypted E2EE messages).
+    pub fn search_local(&self, request: &SearchRequest) -> Result<SearchPage, LocalCacheError> {
+        let parsed = request.parsed();
+        if parsed.is_empty() {
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                total: 0,
+                offset: request.offset,
+                limit: request.limit,
+                has_more: false,
             });
         }
-        Ok(hits)
+        let Ok(date_bounds) = parsed.filters.date_bounds(Utc::now().date_naive()) else {
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                total: 0,
+                offset: request.offset,
+                limit: request.limit,
+                has_more: false,
+            });
+        };
+
+        let allowed: Option<HashSet<EntityId>> = request
+            .allowed_channel_ids
+            .as_ref()
+            .map(|ids| ids.iter().copied().collect());
+
+        let channels = self.list_channels()?;
+        let channel_names: HashMap<EntityId, String> = channels
+            .into_iter()
+            .filter(|ch| allowed.as_ref().is_none_or(|set| set.contains(&ch.id)))
+            .map(|ch| (ch.id, ch.name))
+            .collect();
+
+        let mut hits = Vec::new();
+        let ws_id = self.workspace_id;
+
+        if parsed.filters.kind != Some(SearchHitKind::Card) {
+            let mut candidate_jsons: Vec<String> = Vec::new();
+            if !parsed.terms.is_empty() {
+                let fts_query = parsed
+                    .terms
+                    .iter()
+                    .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut stmt = self.conn.prepare(
+                    "SELECT m.json
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE messages_fts MATCH ?1
+                     ORDER BY m.created_at DESC
+                     LIMIT 500",
+                )?;
+                let rows = stmt.query_map(params![fts_query], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    candidate_jsons.push(row?);
+                }
+            }
+            if candidate_jsons.is_empty() {
+                let mut stmt = self.conn.prepare(
+                    "SELECT json FROM messages
+                     WHERE plaintext_body IS NOT NULL
+                     ORDER BY created_at DESC
+                     LIMIT 500",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    candidate_jsons.push(row?);
+                }
+            }
+
+            for raw_json in candidate_jsons {
+                let Ok(msg) = serde_json::from_str::<Message>(&raw_json) else {
+                    continue;
+                };
+                if let Some(ref set) = allowed
+                    && !set.contains(&msg.channel_id)
+                {
+                    continue;
+                }
+                let ch_name = channel_names
+                    .get(&msg.channel_id)
+                    .map(String::as_str)
+                    .unwrap_or("channel");
+                if let Some(snippet) = message_matches_query(&msg, ch_name, &parsed, date_bounds) {
+                    hits.push(SearchHit {
+                        id: msg.id,
+                        kind: SearchHitKind::Message,
+                        workspace_id: ws_id,
+                        channel_id: msg.channel_id,
+                        channel_name: ch_name.to_string(),
+                        author_name: msg.author.display_name().to_string(),
+                        author_is_app: msg.author.is_app(),
+                        app_category: msg.author.app_category().map(ToString::to_string),
+                        entity_key: None,
+                        snippet,
+                        created_at: msg.created_at,
+                        from_local_cache: true,
+                    });
+                }
+            }
+        }
+
+        if parsed.filters.kind != Some(SearchHitKind::Message) {
+            for card in self.list_cards()? {
+                if let Some(ref set) = allowed
+                    && !set.contains(&card.channel_id)
+                {
+                    continue;
+                }
+                let ch_name = channel_names
+                    .get(&card.channel_id)
+                    .map(String::as_str)
+                    .unwrap_or("channel");
+                if let Some(snippet) = card_matches_query(&card, ch_name, &parsed, date_bounds) {
+                    let (app_name, cat) = infer_card_app(&card.entity_key);
+                    hits.push(SearchHit {
+                        id: card.id,
+                        kind: SearchHitKind::Card,
+                        workspace_id: ws_id,
+                        channel_id: card.channel_id,
+                        channel_name: ch_name.to_string(),
+                        author_name: app_name.to_string(),
+                        author_is_app: true,
+                        app_category: cat.map(ToString::to_string),
+                        entity_key: Some(card.entity_key),
+                        snippet,
+                        created_at: card.updated_at,
+                        from_local_cache: true,
+                    });
+                }
+            }
+        }
+
+        match request.sort {
+            SearchSort::Newest => hits.sort_by_key(|a| std::cmp::Reverse(a.created_at)),
+            SearchSort::Oldest => hits.sort_by_key(|a| a.created_at),
+        }
+
+        let total = hits.len();
+        let limit = request.limit.clamp(1, 100);
+        let offset = request.offset.min(total);
+        let page_hits: Vec<SearchHit> = hits.into_iter().skip(offset).take(limit).collect();
+        let has_more = offset + page_hits.len() < total;
+
+        Ok(SearchPage {
+            hits: page_hits,
+            total,
+            offset,
+            limit,
+            has_more,
+        })
     }
 }
 
@@ -460,8 +561,10 @@ mod tests {
         )
         .expect("reopen with right key");
         assert_eq!(reopened.last_seq().unwrap(), 42);
-        let hits = reopened.search_local("incident-999", 10).unwrap();
-        assert_eq!(hits.len(), 1);
+        let page = reopened
+            .search_local(&SearchRequest::new("incident-999", 10))
+            .unwrap();
+        assert_eq!(page.hits.len(), 1);
         drop(reopened);
 
         WorkspaceLocalCache::crypto_shred(&db_path).unwrap();
@@ -497,7 +600,14 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(cache.search_local("compliance", 10).unwrap().len(), 1);
+        assert_eq!(
+            cache
+                .search_local(&SearchRequest::new("compliance", 10))
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
         assert!(!db_path.exists());
         assert!(!dir.exists());
     }

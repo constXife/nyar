@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
@@ -71,11 +72,41 @@ struct DiscoveryDocument {
     userinfo_endpoint: String,
 }
 
-#[derive(Debug, Clone)]
-struct PendingAuthState {
-    code_verifier: String,
-    desktop_port: Option<u16>,
-    expires_at: DateTime<Utc>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingAuthState {
+    pub code_verifier: String,
+    pub desktop_port: Option<u16>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Object-safe ephemeral state store for OIDC PKCE/CSRF flows.
+/// Self-hosted uses [`InMemoryOidcStateStore`]; Cloud plugs in Redis/DB so callbacks
+/// succeed across any stateless node without sticky sessions.
+#[async_trait]
+pub trait OidcStateStore: Send + Sync {
+    async fn insert(&self, state: String, pending: PendingAuthState) -> Result<(), OidcError>;
+    async fn take(&self, state: &str) -> Result<Option<PendingAuthState>, OidcError>;
+}
+
+/// Single-node in-memory OIDC state store for self-hosted deployments.
+#[derive(Default)]
+pub struct InMemoryOidcStateStore {
+    states: RwLock<HashMap<String, PendingAuthState>>,
+}
+
+#[async_trait]
+impl OidcStateStore for InMemoryOidcStateStore {
+    async fn insert(&self, state: String, pending: PendingAuthState) -> Result<(), OidcError> {
+        let now = Utc::now();
+        let mut guard = self.states.write().await;
+        guard.retain(|_, v| v.expires_at > now);
+        guard.insert(state, pending);
+        Ok(())
+    }
+
+    async fn take(&self, state: &str) -> Result<Option<PendingAuthState>, OidcError> {
+        Ok(self.states.write().await.remove(state))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,16 +137,20 @@ pub struct OidcAdapter {
     config: OidcConfig,
     http: reqwest::Client,
     discovery: Arc<RwLock<Option<DiscoveryDocument>>>,
-    pending_states: Arc<RwLock<HashMap<String, PendingAuthState>>>,
+    state_store: Arc<dyn OidcStateStore>,
 }
 
 impl OidcAdapter {
     pub fn new(config: OidcConfig) -> Self {
+        Self::with_state_store(config, Arc::new(InMemoryOidcStateStore::default()))
+    }
+
+    pub fn with_state_store(config: OidcConfig, state_store: Arc<dyn OidcStateStore>) -> Self {
         Self {
             config,
             http: reqwest::Client::new(),
             discovery: Arc::new(RwLock::new(None)),
-            pending_states: Arc::new(RwLock::new(HashMap::new())),
+            state_store,
         }
     }
 
@@ -160,20 +195,18 @@ impl OidcAdapter {
         let code_challenge = pkce_s256_challenge(&code_verifier);
         let validated_port = desktop_port.filter(|&p| p >= 1024);
 
-        // Prune expired states and insert the new single-use state (10-minute TTL).
+        // Store single-use PKCE/CSRF state (10-minute TTL).
         let now = Utc::now();
-        {
-            let mut guard = self.pending_states.write().await;
-            guard.retain(|_, v| v.expires_at > now);
-            guard.insert(
+        self.state_store
+            .insert(
                 state.clone(),
                 PendingAuthState {
                     code_verifier,
                     desktop_port: validated_port,
                     expires_at: now + Duration::minutes(10),
                 },
-            );
-        }
+            )
+            .await?;
 
         let mut url = reqwest::Url::parse(&doc.authorization_endpoint)
             .map_err(|e| OidcError::Upstream(e.to_string()))?;
@@ -200,10 +233,9 @@ impl OidcAdapter {
         state: &str,
     ) -> Result<(OidcUserInfo, Option<u16>), OidcError> {
         let pending = self
-            .pending_states
-            .write()
-            .await
-            .remove(state)
+            .state_store
+            .take(state)
+            .await?
             .ok_or(OidcError::InvalidState)?;
         if pending.expires_at <= Utc::now() {
             return Err(OidcError::InvalidState);

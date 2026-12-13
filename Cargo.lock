@@ -1344,6 +1344,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "nyar-core",
+ "nyar-crypto",
  "nyar-protocol",
  "reqwest",
  "serde",

@@ -1,17 +1,47 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use axum::extract::ws::{Message as WsMessage, WebSocket};
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use nyar_core::{AuthContext, EntityId, Permissions};
 use nyar_db::EventLogStore;
 use nyar_protocol::{ClientFrame, GatewayEvent, ServerFrame};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::auth::Authorizer;
-use crate::bus::EventBus;
+use crate::bus::{BusDelivery, DEFAULT_SUBSCRIBER_BUFFER, EventBus, EventSubscription};
 
 const MAX_REPLAY_BATCH: usize = 500;
+const WS_CLOSE_GOING_AWAY: u16 = 1001;
+
+/// RAII guard that tracks active WebSocket connections on this node.
+pub struct WsConnectionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl WsConnectionGuard {
+    pub fn new(counter: Arc<AtomicUsize>) -> Self {
+        Self { counter }
+    }
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub struct GatewaySessionConfig {
+    pub initial_workspaces: Vec<EntityId>,
+    pub shutdown: watch::Receiver<bool>,
+    pub drain_window_ms: u64,
+    pub ws_heartbeat_interval: Duration,
+    pub ws_idle_timeout: Duration,
+    pub guard: WsConnectionGuard,
+}
 
 fn event_channel_id(event: &GatewayEvent) -> Option<EntityId> {
     match event {
@@ -27,13 +57,25 @@ fn event_channel_id(event: &GatewayEvent) -> Option<EntityId> {
     }
 }
 
+fn drain_jitter_ms(session_id: &str, drain_window_ms: u64) -> u64 {
+    if drain_window_ms == 0 {
+        return 0;
+    }
+    let hash = session_id.bytes().fold(0u64, |acc, b| {
+        acc.wrapping_mul(131).wrapping_add(u64::from(b))
+    });
+    hash % drain_window_ms
+}
+
 pub async fn handle_socket(
     socket: WebSocket,
     ctx: AuthContext,
     authorizer: Arc<dyn Authorizer>,
     bus: Arc<dyn EventBus>,
     events: Arc<dyn EventLogStore>,
+    mut cfg: GatewaySessionConfig,
 ) {
+    let _guard = cfg.guard;
     let (mut sender, mut receiver) = socket.split();
     let session_id = Uuid::now_v7().to_string();
 
@@ -44,14 +86,61 @@ pub async fn handle_socket(
         return;
     }
 
-    let mut rx = bus.subscribe();
+    let (sink, mut sub) = EventSubscription::channel(DEFAULT_SUBSCRIBER_BUFFER);
+    let mut subscribed: HashSet<EntityId> = HashSet::new();
+    for ws_id in cfg.initial_workspaces {
+        if subscribed.insert(ws_id) {
+            bus.subscribe_workspace(ws_id, sink.clone()).await;
+        }
+    }
+
     let mut last_sent_seq: HashMap<EntityId, u64> = HashMap::new();
+    let mut last_activity = tokio::time::Instant::now();
+    let heartbeat_enabled = !cfg.ws_heartbeat_interval.is_zero();
+    let tick_period = if heartbeat_enabled {
+        cfg.ws_heartbeat_interval
+    } else {
+        Duration::from_secs(3600)
+    };
+    let mut heartbeat =
+        tokio::time::interval_at(tokio::time::Instant::now() + tick_period, tick_period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
+            _ = heartbeat.tick(), if heartbeat_enabled => {
+                if !cfg.ws_idle_timeout.is_zero() && last_activity.elapsed() >= cfg.ws_idle_timeout {
+                    let _ = sender
+                        .send(WsMessage::Close(Some(CloseFrame {
+                            code: WS_CLOSE_GOING_AWAY,
+                            reason: "idle timeout".into(),
+                        })))
+                        .await;
+                    break;
+                }
+                if sender.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            changed = cfg.shutdown.changed(), if !*cfg.shutdown.borrow() => {
+                if changed.is_ok() && *cfg.shutdown.borrow() {
+                    let jitter = drain_jitter_ms(&session_id, cfg.drain_window_ms);
+                    if jitter > 0 {
+                        tokio::time::sleep(Duration::from_millis(jitter)).await;
+                    }
+                    let _ = sender
+                        .send(WsMessage::Close(Some(CloseFrame {
+                            code: WS_CLOSE_GOING_AWAY,
+                            reason: "server draining".into(),
+                        })))
+                        .await;
+                    break;
+                }
+            }
             incoming = receiver.next() => {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
+                        last_activity = tokio::time::Instant::now();
                         let Ok(frame) = serde_json::from_str::<ClientFrame>(&text) else {
                             continue;
                         };
@@ -63,7 +152,28 @@ pub async fn handle_socket(
                                 if !authorizer.authorize(&ctx, ws_id, Permissions::VIEW_CHANNEL, None).await {
                                     continue;
                                 }
-                                if let Ok(replayed) = events.replay_workspace_events(ws_id, last_seq, MAX_REPLAY_BATCH).await {
+                                if subscribed.insert(ws_id) {
+                                    bus.subscribe_workspace(ws_id, sink.clone()).await;
+                                }
+                                if let Ok(replayed) = events.replay_workspace_events(ws_id, last_seq, MAX_REPLAY_BATCH + 1).await {
+                                    let truncated = last_seq > 0
+                                        && replayed.first().is_some_and(|first| first.seq > last_seq + 1);
+                                    let overflow = replayed.len() > MAX_REPLAY_BATCH;
+                                    if truncated || overflow {
+                                        let reason = if truncated {
+                                            "event_log_truncated"
+                                        } else {
+                                            "replay_window_exceeded"
+                                        };
+                                        let resync = ServerFrame::ResyncRequired {
+                                            workspace_id: ws_id,
+                                            reason: reason.to_string(),
+                                        };
+                                        if send_frame(&mut sender, &resync).await.is_err() {
+                                            return;
+                                        }
+                                        continue;
+                                    }
                                     for rec in replayed {
                                         let Ok(payload) = serde_json::from_str::<GatewayEvent>(&rec.payload_json) else {
                                             continue;
@@ -92,14 +202,17 @@ pub async fn handle_socket(
                             }
                         }
                     }
+                    Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Binary(_))) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
                     Some(Ok(WsMessage::Close(_))) | None => break,
                     Some(Err(_)) => break,
-                    _ => {}
                 }
             }
-            event = rx.recv() => {
-                match event {
-                    Ok(ev) => {
+            delivery = sub.recv() => {
+                match delivery {
+                    Some(BusDelivery::Event(published)) => {
+                        let ev = &published.event;
                         if !authorizer
                             .authorize(&ctx, ev.workspace_id, Permissions::VIEW_CHANNEL, event_channel_id(&ev.payload))
                             .await
@@ -109,18 +222,25 @@ pub async fn handle_socket(
                         let entry = last_sent_seq.entry(ev.workspace_id).or_insert(0);
                         if ev.seq > *entry {
                             *entry = ev.seq;
-                            let frame = ServerFrame::Event {
-                                workspace_id: ev.workspace_id,
-                                seq: ev.seq,
-                                payload: ev.payload,
-                            };
-                            if send_frame(&mut sender, &frame).await.is_err() {
+                            if sender
+                                .send(WsMessage::Text(published.serialized_frame.as_ref().into()))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Some(BusDelivery::Lagged { workspace_id }) => {
+                        let frame = ServerFrame::ResyncRequired {
+                            workspace_id,
+                            reason: "event_buffer_overflow".into(),
+                        };
+                        if send_frame(&mut sender, &frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => break,
                 }
             }
         }

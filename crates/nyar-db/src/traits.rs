@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nyar_core::{
-    Channel, ChannelOverride, EntityId, LiveCard, Message, MessageContent, ReadCursor, Role,
-    SearchHit, User, Workspace, WorkspaceEventRecord,
+    Attachment, Channel, ChannelOverride, EntityId, LiveCard, Message, MessageContent, ReadCursor,
+    Role, SearchPage, SearchRequest, User, Workspace, WorkspaceEventRecord,
 };
 use thiserror::Error;
 
@@ -12,6 +12,8 @@ pub enum DbError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("invalid query: {0}")]
+    InvalidQuery(String),
     #[error("storage error: {0}")]
     Internal(String),
 }
@@ -81,6 +83,15 @@ pub trait ChatStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<Message>, DbError>;
 
+    /// Loads a context window of messages centered around `anchor_message_id` (ordered oldest-to-newest).
+    async fn list_messages_around(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        anchor_message_id: EntityId,
+        limit: usize,
+    ) -> Result<Vec<Message>, DbError>;
+
     /// Toggles a single emoji reaction for `(message_id, actor_key)`.
     /// Returns `true` if added, `false` if removed.
     async fn toggle_reaction(
@@ -142,12 +153,11 @@ pub trait EventLogStore: Send + Sync {
 
 #[async_trait]
 pub trait SearchStore: Send + Sync {
-    async fn search_messages(
+    async fn search(
         &self,
         workspace_id: EntityId,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<SearchHit>, DbError>;
+        request: &SearchRequest,
+    ) -> Result<SearchPage, DbError>;
 }
 
 /// Persisted user session (stores only `token_hash`, never the raw bearer token).
@@ -248,6 +258,42 @@ pub trait AuthStore: Send + Sync {
 }
 
 pub use nyar_core::WorkspaceMemberInfo;
+
+/// Metadata store for logical file attachments (`attachments` table).
+/// Separates searchable per-upload metadata (filename, channel permissions, lifecycle status)
+/// from content-addressed physical bytes in `BlobStorage`.
+#[async_trait]
+pub trait AttachmentStore: Send + Sync {
+    async fn create_attachment(&self, attachment: Attachment) -> Result<Attachment, DbError>;
+
+    async fn get_attachment(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+    ) -> Result<Option<Attachment>, DbError>;
+
+    async fn mark_attachment_ready(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+        size_bytes: u64,
+        sha256: String,
+    ) -> Result<Attachment, DbError>;
+
+    async fn find_ready_attachment_by_sha256(
+        &self,
+        workspace_id: EntityId,
+        sha256: &str,
+    ) -> Result<Option<Attachment>, DbError>;
+
+    async fn search_attachments(
+        &self,
+        workspace_id: EntityId,
+        query: &str,
+        allowed_channels: Option<&[EntityId]>,
+        limit: usize,
+    ) -> Result<Vec<Attachment>, DbError>;
+}
 
 #[async_trait]
 pub trait RbacStore: Send + Sync {

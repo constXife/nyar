@@ -1,3 +1,4 @@
+pub mod attachment;
 pub mod attention;
 pub mod card;
 pub mod channel;
@@ -5,17 +6,24 @@ pub mod event;
 pub mod id;
 pub mod identity;
 pub mod rbac;
+pub mod search;
 
+pub use attachment::{Attachment, AttachmentStatus};
 pub use attention::{AlertEvent, AttentionLevel};
 pub use card::{CardAction, CardMetric, CardPhase, CardStatus, LiveCard, PhaseState};
 pub use channel::{Channel, ChannelKind, Message, MessageContent, Thread, ThreadParent, Workspace};
-pub use event::{ReadCursor, SearchHit, WorkspaceEventRecord};
+pub use event::{ReadCursor, WorkspaceEventRecord};
 pub use id::EntityId;
 pub use identity::{
     ActorRef, App, AppCapability, AppInstallation, MemberStatus, Role, User, UserIdentity,
     WorkspaceMember, WorkspaceMemberInfo,
 };
 pub use rbac::{AuthContext, ChannelOverride, Permissions, evaluate_rbac};
+pub use search::{
+    ParsedSearchQuery, SearchFilters, SearchHasFilter, SearchHit, SearchHitKind, SearchPage,
+    SearchPeriod, SearchRequest, SearchSort, SearchSource, SearchValidationError, body_has_file,
+    body_has_link, card_matches_query, infer_card_app, merge_search_pages, message_matches_query,
+};
 
 #[cfg(test)]
 mod tests {

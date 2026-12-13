@@ -203,6 +203,7 @@ mod tests {
                 app_id: EntityId::now(),
                 installation_id: EntityId::now(),
                 name: "ci-deployer".into(),
+                category: Some("ci".into()),
                 delegated_by: Some(EntityId::now()),
             },
             workspace_id: Some(ws_id),

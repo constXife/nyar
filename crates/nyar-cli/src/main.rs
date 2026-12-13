@@ -151,8 +151,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Search { query, limit } => {
             let ws_id = resolve_workspace(&client, cli.workspace.as_deref()).await?;
-            let hits = client.search_messages(ws_id, &query, limit).await?;
-            println!("{}", serde_json::to_string_pretty(&hits)?);
+            let page = client
+                .search(ws_id, &query, nyar_core::SearchSort::Newest, limit, 0)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&page)?);
         }
         Commands::CardAction {
             key,

@@ -425,7 +425,7 @@ pub fn view_sidebar<'a>(
     .width(Length::Fill)
     .padding(0)
     .class(flat_hover_button_class(TOKENS.radius_sm))
-    .on_press(Message::ToggleSearch);
+    .on_press(Message::OpenPalette(String::new()));
 
     let add_ch_btn = widget::button::custom(
         widget::container(muted_caption("+"))
@@ -484,7 +484,7 @@ pub fn view_sidebar<'a>(
     let all_cards = state.all_cards();
     let active_thread_key = match center_view {
         CenterView::Thread { entity_key, .. } => entity_key.as_deref(),
-        CenterView::Channel | CenterView::Search | CenterView::Settings => None,
+        CenterView::Channel | CenterView::Settings => None,
     };
 
     for ch in &state.channels {
@@ -624,7 +624,7 @@ pub fn view_right_panel<'a>(
     overlay: bool,
 ) -> Option<Element<'a, Message>> {
     let content = match right_view {
-        RightView::Hidden => return None,
+        RightView::Hidden | RightView::Search => return None,
         RightView::Members => view_members_panel(members, invite_handle, avatar_cache),
         RightView::Profile(username) => view_profile_panel(username, members, avatar_cache),
     };

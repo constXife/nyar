@@ -4,15 +4,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use nyar_core::{
-    ActorRef, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, ChannelOverride, EntityId,
-    LiveCard, Message, MessageContent, Permissions, PhaseState, ReadCursor, Role, SearchHit, User,
-    Workspace, WorkspaceEventRecord,
+    ActorRef, Attachment, AttachmentStatus, CardMetric, CardPhase, CardStatus, Channel,
+    ChannelKind, ChannelOverride, EntityId, LiveCard, Message, MessageContent, Permissions,
+    PhaseState, ReadCursor, Role, SearchHit, SearchHitKind, SearchPage, SearchRequest, SearchSort,
+    User, Workspace, WorkspaceEventRecord, card_matches_query, infer_card_app,
+    message_matches_query,
 };
 use tokio::sync::RwLock;
 
 use crate::traits::{
-    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, RbacStore,
-    ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
+    AppTokenRecord, AttachmentStore, AuthStore, CardStore, ChatStore, DbError, EventLogStore,
+    RbacStore, ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
 };
 
 type MessageMap = HashMap<(EntityId, EntityId), Vec<Message>>;
@@ -50,6 +52,7 @@ pub struct InMemoryStore {
     member_roles: Arc<RwLock<MemberRoleMap>>,
     channel_overrides: Arc<RwLock<OverrideMap>>,
     reactions: Arc<RwLock<ReactionMap>>,
+    attachments: Arc<RwLock<HashMap<(EntityId, EntityId), Attachment>>>,
 }
 
 impl Default for InMemoryStore {
@@ -87,6 +90,7 @@ impl Default for InMemoryStore {
             member_roles: Arc::new(RwLock::new(HashMap::new())),
             channel_overrides: Arc::new(RwLock::new(HashMap::new())),
             reactions: Arc::new(RwLock::new(HashMap::new())),
+            attachments: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -335,6 +339,7 @@ impl InMemoryStore {
             member_roles: Arc::new(RwLock::new(HashMap::new())),
             channel_overrides: Arc::new(RwLock::new(HashMap::new())),
             reactions: Arc::new(RwLock::new(HashMap::new())),
+            attachments: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -578,6 +583,35 @@ impl ChatStore for InMemoryStore {
         Ok(msgs[start..].to_vec())
     }
 
+    async fn list_messages_around(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        anchor_message_id: EntityId,
+        limit: usize,
+    ) -> Result<Vec<Message>, DbError> {
+        let guard = self.messages.read().await;
+        let msgs = guard
+            .get(&(workspace_id, channel_id))
+            .cloned()
+            .unwrap_or_default();
+        if msgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.max(1);
+        let Some(pos) = msgs.iter().position(|m| m.id == anchor_message_id) else {
+            let start = msgs.len().saturating_sub(limit);
+            return Ok(msgs[start..].to_vec());
+        };
+        let half = limit / 2;
+        let mut start = pos.saturating_sub(half);
+        let end = (start + limit).min(msgs.len());
+        if end - start < limit {
+            start = end.saturating_sub(limit);
+        }
+        Ok(msgs[start..end].to_vec())
+    }
+
     async fn toggle_reaction(
         &self,
         workspace_id: EntityId,
@@ -697,39 +731,122 @@ impl EventLogStore for InMemoryStore {
 
 #[async_trait]
 impl SearchStore for InMemoryStore {
-    async fn search_messages(
+    async fn search(
         &self,
         workspace_id: EntityId,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<SearchHit>, DbError> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return Ok(Vec::new());
+        request: &SearchRequest,
+    ) -> Result<SearchPage, DbError> {
+        let parsed = request.parsed();
+        if parsed.is_empty() {
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                total: 0,
+                offset: request.offset,
+                limit: request.limit,
+                has_more: false,
+            });
         }
-        let guard = self.messages.read().await;
+        let date_bounds = parsed
+            .filters
+            .date_bounds(Utc::now().date_naive())
+            .map_err(|e| DbError::InvalidQuery(e.to_string()))?;
+
+        let allowed: Option<HashSet<EntityId>> = request
+            .allowed_channel_ids
+            .as_ref()
+            .map(|ids| ids.iter().copied().collect());
+
+        let channel_names: HashMap<EntityId, String> = {
+            let ch_guard = self.channels.read().await;
+            ch_guard
+                .iter()
+                .filter(|ch| {
+                    ch.workspace_id == workspace_id
+                        && allowed.as_ref().is_none_or(|set| set.contains(&ch.id))
+                })
+                .map(|ch| (ch.id, ch.name.clone()))
+                .collect()
+        };
+
         let mut hits = Vec::new();
-        for ((ws_id, _), msgs) in guard.iter() {
-            if *ws_id != workspace_id {
-                continue;
+
+        if parsed.filters.kind != Some(SearchHitKind::Card) {
+            let guard = self.messages.read().await;
+            for ((ws_id, ch_id), msgs) in guard.iter() {
+                if *ws_id != workspace_id {
+                    continue;
+                }
+                let Some(ch_name) = channel_names.get(ch_id) else {
+                    continue;
+                };
+                for m in msgs {
+                    if let Some(snippet) = message_matches_query(m, ch_name, &parsed, date_bounds) {
+                        hits.push(SearchHit {
+                            id: m.id,
+                            kind: SearchHitKind::Message,
+                            workspace_id: m.workspace_id,
+                            channel_id: m.channel_id,
+                            channel_name: ch_name.clone(),
+                            author_name: m.author.display_name().to_string(),
+                            author_is_app: m.author.is_app(),
+                            app_category: m.author.app_category().map(ToString::to_string),
+                            entity_key: None,
+                            snippet,
+                            created_at: m.created_at,
+                            from_local_cache: false,
+                        });
+                    }
+                }
             }
-            for m in msgs {
-                if let Some(body) = m.content.as_plaintext()
-                    && body.to_lowercase().contains(&needle)
-                {
+        }
+
+        if parsed.filters.kind != Some(SearchHitKind::Message) {
+            let cards_guard = self.cards.read().await;
+            for ((ws_id, _), card) in cards_guard.iter() {
+                if *ws_id != workspace_id {
+                    continue;
+                }
+                let Some(ch_name) = channel_names.get(&card.channel_id) else {
+                    continue;
+                };
+                if let Some(snippet) = card_matches_query(card, ch_name, &parsed, date_bounds) {
+                    let (app_name, cat) = infer_card_app(&card.entity_key);
                     hits.push(SearchHit {
-                        message_id: m.id,
-                        workspace_id: m.workspace_id,
-                        channel_id: m.channel_id,
-                        author_name: m.author.display_name().to_string(),
-                        snippet: body.to_string(),
-                        created_at: m.created_at,
+                        id: card.id,
+                        kind: SearchHitKind::Card,
+                        workspace_id: card.workspace_id,
+                        channel_id: card.channel_id,
+                        channel_name: ch_name.clone(),
+                        author_name: app_name.to_string(),
+                        author_is_app: true,
+                        app_category: cat.map(ToString::to_string),
+                        entity_key: Some(card.entity_key.clone()),
+                        snippet,
+                        created_at: card.updated_at,
+                        from_local_cache: false,
                     });
                 }
             }
         }
-        hits.truncate(limit);
-        Ok(hits)
+
+        match request.sort {
+            SearchSort::Newest => hits.sort_by_key(|a| std::cmp::Reverse(a.created_at)),
+            SearchSort::Oldest => hits.sort_by_key(|a| a.created_at),
+        }
+
+        let total = hits.len();
+        let limit = request.limit.clamp(1, 100);
+        let offset = request.offset.min(total);
+        let page_hits: Vec<SearchHit> = hits.into_iter().skip(offset).take(limit).collect();
+        let has_more = offset + page_hits.len() < total;
+
+        Ok(SearchPage {
+            hits: page_hits,
+            total,
+            offset,
+            limit,
+            has_more,
+        })
     }
 }
 
@@ -1128,5 +1245,90 @@ impl RbacStore for InMemoryStore {
             .into_iter()
             .find(|m| m.user_id == user_id)
             .ok_or_else(|| DbError::NotFound(format!("workspace member {user_id}")))
+    }
+}
+
+#[async_trait]
+impl AttachmentStore for InMemoryStore {
+    async fn create_attachment(&self, attachment: Attachment) -> Result<Attachment, DbError> {
+        self.attachments
+            .write()
+            .await
+            .insert((attachment.workspace_id, attachment.id), attachment.clone());
+        Ok(attachment)
+    }
+
+    async fn get_attachment(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+    ) -> Result<Option<Attachment>, DbError> {
+        Ok(self
+            .attachments
+            .read()
+            .await
+            .get(&(workspace_id, attachment_id))
+            .cloned())
+    }
+
+    async fn mark_attachment_ready(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+        size_bytes: u64,
+        sha256: String,
+    ) -> Result<Attachment, DbError> {
+        let mut guard = self.attachments.write().await;
+        let att = guard
+            .get_mut(&(workspace_id, attachment_id))
+            .ok_or_else(|| DbError::NotFound(format!("attachment {attachment_id}")))?;
+        att.size_bytes = size_bytes;
+        att.sha256 = sha256;
+        att.status = AttachmentStatus::Ready;
+        Ok(att.clone())
+    }
+
+    async fn find_ready_attachment_by_sha256(
+        &self,
+        workspace_id: EntityId,
+        sha256: &str,
+    ) -> Result<Option<Attachment>, DbError> {
+        Ok(self
+            .attachments
+            .read()
+            .await
+            .values()
+            .find(|a| {
+                a.workspace_id == workspace_id
+                    && a.status == AttachmentStatus::Ready
+                    && a.sha256 == sha256
+            })
+            .cloned())
+    }
+
+    async fn search_attachments(
+        &self,
+        workspace_id: EntityId,
+        query: &str,
+        allowed_channels: Option<&[EntityId]>,
+        limit: usize,
+    ) -> Result<Vec<Attachment>, DbError> {
+        let needle = query.trim().to_lowercase();
+        let mut items: Vec<Attachment> = self
+            .attachments
+            .read()
+            .await
+            .values()
+            .filter(|a| a.workspace_id == workspace_id && a.status == AttachmentStatus::Ready)
+            .filter(|a| needle.is_empty() || a.filename.to_lowercase().contains(&needle))
+            .filter(|a| match (allowed_channels, a.channel_id) {
+                (Some(allowed), Some(ch_id)) => allowed.contains(&ch_id),
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        items.truncate(limit.clamp(1, 200));
+        Ok(items)
     }
 }

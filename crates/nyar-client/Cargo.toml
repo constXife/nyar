@@ -8,6 +8,7 @@ license.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 nyar-core.workspace = true
+nyar-crypto.workspace = true
 nyar-protocol.workspace = true
 reqwest.workspace = true
 serde.workspace = true

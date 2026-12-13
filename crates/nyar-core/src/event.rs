@@ -22,14 +22,3 @@ pub struct ReadCursor {
     pub last_read_seq: u64,
     pub updated_at: DateTime<Utc>,
 }
-
-/// Full-text search match returned by `SearchStore`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchHit {
-    pub message_id: EntityId,
-    pub workspace_id: EntityId,
-    pub channel_id: EntityId,
-    pub author_name: String,
-    pub snippet: String,
-    pub created_at: DateTime<Utc>,
-}

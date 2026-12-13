@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -43,6 +44,44 @@ impl AuthRateLimitConfig {
             cfg.trust_proxy_headers = true;
         }
         cfg
+    }
+}
+
+/// Object-safe rate-limiting seam (in-memory sliding window for self-hosted, Redis/edge for Cloud).
+#[async_trait]
+pub trait RateLimiter: Send + Sync {
+    fn trust_proxy_headers(&self) -> bool;
+    fn client_ip(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> String;
+    async fn check_login(&self, ip: &str, handle: &str) -> Result<(), u64>;
+    async fn check_register(&self, ip: &str) -> Result<(), u64>;
+    async fn check_oidc_start(&self, ip: &str) -> Result<(), u64>;
+
+    /// Optional per-actor WebSocket connection admission limit (default: unlimited).
+    async fn check_ws_connect(&self, _actor_key: &str) -> Result<(), u64> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl RateLimiter for AuthRateLimiter {
+    fn trust_proxy_headers(&self) -> bool {
+        AuthRateLimiter::trust_proxy_headers(self)
+    }
+
+    fn client_ip(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+        AuthRateLimiter::client_ip(self, peer, headers)
+    }
+
+    async fn check_login(&self, ip: &str, handle: &str) -> Result<(), u64> {
+        AuthRateLimiter::check_login(self, ip, handle)
+    }
+
+    async fn check_register(&self, ip: &str) -> Result<(), u64> {
+        AuthRateLimiter::check_register(self, ip)
+    }
+
+    async fn check_oidc_start(&self, ip: &str) -> Result<(), u64> {
+        AuthRateLimiter::check_oidc_start(self, ip)
     }
 }
 

@@ -5,8 +5,8 @@ pub mod traits;
 pub use memory::InMemoryStore;
 pub use sqlite::SqliteStore;
 pub use traits::{
-    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, RbacStore,
-    ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
+    AppTokenRecord, AttachmentStore, AuthStore, CardStore, ChatStore, DbError, EventLogStore,
+    RbacStore, ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
 };
 
 #[cfg(test)]
@@ -129,18 +129,36 @@ mod tests {
             .await
             .expect("append encrypted");
 
-        // 3. FTS search scoped by workspace_id.
-        let hits_a = store
-            .search_messages(ws_a.id, "INC-402", 10)
+        // 3. FTS & structured search scoped by workspace_id.
+        let page_a = store
+            .search(ws_a.id, &nyar_core::SearchRequest::new("INC-402", 10))
             .await
             .expect("search ws_a");
-        assert_eq!(hits_a.len(), 1);
-        assert_eq!(hits_a[0].message_id, m1.id);
-        let hits_b = store
-            .search_messages(ws_b.id, "INC-402", 10)
+        assert_eq!(page_a.hits.len(), 1);
+        assert_eq!(page_a.hits[0].id, m1.id);
+        assert_eq!(page_a.total, 1);
+
+        let page_b = store
+            .search(ws_b.id, &nyar_core::SearchRequest::new("INC-402", 10))
             .await
             .expect("search ws_b");
-        assert!(hits_b.is_empty());
+        assert!(page_b.hits.is_empty());
+
+        // Filter-only & RBAC channel allowlist check.
+        let mut restricted_req = nyar_core::SearchRequest::new("from:alice in:general", 10);
+        restricted_req.allowed_channel_ids = Some(vec![EntityId::now()]);
+        let restricted = store
+            .search(ws_a.id, &restricted_req)
+            .await
+            .expect("restricted search");
+        assert!(restricted.hits.is_empty());
+
+        // Context window jump-to-message check.
+        let around = store
+            .list_messages_around(ws_a.id, ch_a.id, m1.id, 10)
+            .await
+            .expect("list_messages_around");
+        assert!(around.iter().any(|m| m.id == m1.id));
 
         // 4. LiveCard idempotency + version bump + workspace isolation.
         let c1 = store

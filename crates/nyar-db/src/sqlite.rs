@@ -1,18 +1,20 @@
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nyar_core::{
-    ActorRef, CardAction, CardMetric, CardPhase, CardStatus, Channel, ChannelKind, ChannelOverride,
-    EntityId, LiveCard, Message, MessageContent, Permissions, ReadCursor, Role, SearchHit, User,
-    Workspace, WorkspaceEventRecord,
+    ActorRef, Attachment, AttachmentStatus, CardAction, CardMetric, CardPhase, CardStatus, Channel,
+    ChannelKind, ChannelOverride, EntityId, LiveCard, Message, MessageContent, Permissions,
+    ReadCursor, Role, SearchHit, SearchHitKind, SearchPage, SearchRequest, SearchSort, User,
+    Workspace, WorkspaceEventRecord, card_matches_query, infer_card_app, message_matches_query,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
 use crate::traits::{
-    AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, RbacStore,
-    ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
+    AppTokenRecord, AttachmentStore, AuthStore, CardStore, ChatStore, DbError, EventLogStore,
+    RbacStore, ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
 };
 
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
@@ -621,6 +623,71 @@ impl ChatStore for SqliteStore {
         rows.iter().map(decode_message_row).collect()
     }
 
+    async fn list_messages_around(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        anchor_message_id: EntityId,
+        limit: usize,
+    ) -> Result<Vec<Message>, DbError> {
+        let limit = limit.max(1);
+        let before_limit = (limit / 2) + 1;
+        let after_limit = limit.saturating_sub(before_limit);
+        let ws = workspace_id.to_string();
+        let ch = channel_id.to_string();
+        let anchor = anchor_message_id.to_string();
+
+        let before_rows = sqlx::query(
+            "SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+             FROM (
+                 SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+                 FROM messages
+                 WHERE workspace_id = ?1 AND channel_id = ?2 AND id <= ?3
+                 ORDER BY id DESC
+                 LIMIT ?4
+             )
+             ORDER BY id ASC",
+        )
+        .bind(&ws)
+        .bind(&ch)
+        .bind(&anchor)
+        .bind(before_limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        let after_rows = if after_limit > 0 {
+            sqlx::query(
+                "SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+                 FROM messages
+                 WHERE workspace_id = ?1 AND channel_id = ?2 AND id > ?3
+                 ORDER BY id ASC
+                 LIMIT ?4",
+            )
+            .bind(&ws)
+            .bind(&ch)
+            .bind(&anchor)
+            .bind(after_limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?
+        } else {
+            Vec::new()
+        };
+
+        let mut out: Vec<Message> = before_rows
+            .iter()
+            .chain(after_rows.iter())
+            .map(decode_message_row)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if out.is_empty() {
+            return self.list_messages(workspace_id, channel_id, limit).await;
+        }
+        out.sort_by_key(|a| a.id.to_string());
+        Ok(out)
+    }
+
     async fn toggle_reaction(
         &self,
         workspace_id: EntityId,
@@ -922,52 +989,171 @@ impl EventLogStore for SqliteStore {
 
 #[async_trait]
 impl SearchStore for SqliteStore {
-    async fn search_messages(
+    async fn search(
         &self,
         workspace_id: EntityId,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<SearchHit>, DbError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
+        request: &SearchRequest,
+    ) -> Result<SearchPage, DbError> {
+        let parsed = request.parsed();
+        if parsed.is_empty() {
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                total: 0,
+                offset: request.offset,
+                limit: request.limit,
+                has_more: false,
+            });
+        }
+        let date_bounds = parsed
+            .filters
+            .date_bounds(Utc::now().date_naive())
+            .map_err(|e| DbError::InvalidQuery(e.to_string()))?;
+
+        let allowed: Option<HashSet<EntityId>> = request
+            .allowed_channel_ids
+            .as_ref()
+            .map(|ids| ids.iter().copied().collect());
+
+        let channels = self.list_channels(workspace_id).await?;
+        let channel_names: HashMap<EntityId, String> = channels
+            .into_iter()
+            .filter(|ch| allowed.as_ref().is_none_or(|set| set.contains(&ch.id)))
+            .map(|ch| (ch.id, ch.name))
+            .collect();
+
+        if channel_names.is_empty() {
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                total: 0,
+                offset: request.offset,
+                limit: request.limit,
+                has_more: false,
+            });
         }
 
-        // Escape FTS5 special characters by quoting each whitespace-separated term.
-        let fts_query = trimmed
-            .split_whitespace()
-            .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut hits = Vec::new();
+        let ws = workspace_id.to_string();
 
-        let rows = sqlx::query(
-            "SELECT message_id, workspace_id, channel_id, author_name, body, created_at
-             FROM messages_fts
-             WHERE workspace_id = ?1 AND messages_fts MATCH ?2
-             ORDER BY rank
-             LIMIT ?3",
-        )
-        .bind(workspace_id.to_string())
-        .bind(&fts_query)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
+        if parsed.filters.kind != Some(SearchHitKind::Card) {
+            // Use FTS5 when free-text terms are present; fall back to direct scan for filter-only queries.
+            let msg_rows = if !parsed.terms.is_empty() {
+                let fts_query = parsed
+                    .terms
+                    .iter()
+                    .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let fts_rows = sqlx::query(
+                    "SELECT m.id, m.workspace_id, m.channel_id, m.thread_id, m.author_json, m.content_json, m.client_nonce, m.created_at
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE f.workspace_id = ?1 AND messages_fts MATCH ?2
+                     ORDER BY m.created_at DESC
+                     LIMIT 500",
+                )
+                .bind(&ws)
+                .bind(&fts_query)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx)?;
+                if fts_rows.is_empty() {
+                    // Substring fallback for partial tokens (e.g. "pay" matching "payments", or symbols).
+                    sqlx::query(
+                        "SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+                         FROM messages
+                         WHERE workspace_id = ?1 AND plaintext_body IS NOT NULL
+                         ORDER BY created_at DESC
+                         LIMIT 500",
+                    )
+                    .bind(&ws)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_sqlx)?
+                } else {
+                    fts_rows
+                }
+            } else {
+                sqlx::query(
+                    "SELECT id, workspace_id, channel_id, thread_id, author_json, content_json, client_nonce, created_at
+                     FROM messages
+                     WHERE workspace_id = ?1 AND plaintext_body IS NOT NULL
+                     ORDER BY created_at DESC
+                     LIMIT 500",
+                )
+                .bind(&ws)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx)?
+            };
 
-        rows.iter()
-            .map(|r| {
-                Ok(SearchHit {
-                    message_id: parse_id(&r.try_get::<String, _>("message_id").map_err(map_sqlx)?)?,
-                    workspace_id: parse_id(
-                        &r.try_get::<String, _>("workspace_id").map_err(map_sqlx)?,
-                    )?,
-                    channel_id: parse_id(&r.try_get::<String, _>("channel_id").map_err(map_sqlx)?)?,
-                    author_name: r.try_get("author_name").map_err(map_sqlx)?,
-                    snippet: r.try_get("body").map_err(map_sqlx)?,
-                    created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
-                })
-            })
-            .collect()
+            for row in &msg_rows {
+                let msg = decode_message_row(row)?;
+                let Some(ch_name) = channel_names.get(&msg.channel_id) else {
+                    continue;
+                };
+                if let Some(snippet) = message_matches_query(&msg, ch_name, &parsed, date_bounds) {
+                    hits.push(SearchHit {
+                        id: msg.id,
+                        kind: SearchHitKind::Message,
+                        workspace_id: msg.workspace_id,
+                        channel_id: msg.channel_id,
+                        channel_name: ch_name.clone(),
+                        author_name: msg.author.display_name().to_string(),
+                        author_is_app: msg.author.is_app(),
+                        app_category: msg.author.app_category().map(ToString::to_string),
+                        entity_key: None,
+                        snippet,
+                        created_at: msg.created_at,
+                        from_local_cache: false,
+                    });
+                }
+            }
+        }
+
+        if parsed.filters.kind != Some(SearchHitKind::Message) {
+            let cards = self.list_cards(workspace_id).await?;
+            for card in &cards {
+                let Some(ch_name) = channel_names.get(&card.channel_id) else {
+                    continue;
+                };
+                if let Some(snippet) = card_matches_query(card, ch_name, &parsed, date_bounds) {
+                    let (app_name, cat) = infer_card_app(&card.entity_key);
+                    hits.push(SearchHit {
+                        id: card.id,
+                        kind: SearchHitKind::Card,
+                        workspace_id: card.workspace_id,
+                        channel_id: card.channel_id,
+                        channel_name: ch_name.clone(),
+                        author_name: app_name.to_string(),
+                        author_is_app: true,
+                        app_category: cat.map(ToString::to_string),
+                        entity_key: Some(card.entity_key.clone()),
+                        snippet,
+                        created_at: card.updated_at,
+                        from_local_cache: false,
+                    });
+                }
+            }
+        }
+
+        match request.sort {
+            SearchSort::Newest => hits.sort_by_key(|a| std::cmp::Reverse(a.created_at)),
+            SearchSort::Oldest => hits.sort_by_key(|a| a.created_at),
+        }
+
+        let total = hits.len();
+        let limit = request.limit.clamp(1, 100);
+        let offset = request.offset.min(total);
+        let page_hits: Vec<SearchHit> = hits.into_iter().skip(offset).take(limit).collect();
+        let has_more = offset + page_hits.len() < total;
+
+        Ok(SearchPage {
+            hits: page_hits,
+            total,
+            offset,
+            limit,
+            has_more,
+        })
     }
 }
 
@@ -1725,5 +1911,157 @@ impl RbacStore for SqliteStore {
             .into_iter()
             .find(|m| m.user_id == user_id)
             .ok_or_else(|| DbError::NotFound(format!("workspace member {user_id}")))
+    }
+}
+
+fn parse_attachment_row(row: &sqlx::sqlite::SqliteRow) -> Result<Attachment, DbError> {
+    let id_str: String = row.try_get("id").map_err(map_sqlx)?;
+    let ws_str: String = row.try_get("workspace_id").map_err(map_sqlx)?;
+    let ch_str: Option<String> = row.try_get("channel_id").map_err(map_sqlx)?;
+    let status_str: String = row.try_get("status").map_err(map_sqlx)?;
+    let created_str: String = row.try_get("created_at").map_err(map_sqlx)?;
+    let size_i64: i64 = row.try_get("size_bytes").map_err(map_sqlx)?;
+    let encrypted_i64: i64 = row.try_get("encrypted").map_err(map_sqlx)?;
+
+    Ok(Attachment {
+        id: parse_id(&id_str)?,
+        workspace_id: parse_id(&ws_str)?,
+        channel_id: ch_str.as_deref().map(parse_id).transpose()?,
+        uploader_key: row.try_get("uploader_key").map_err(map_sqlx)?,
+        filename: row.try_get("filename").map_err(map_sqlx)?,
+        mime_type: row.try_get("mime_type").map_err(map_sqlx)?,
+        size_bytes: u64::try_from(size_i64).unwrap_or(0),
+        sha256: row.try_get("sha256").map_err(map_sqlx)?,
+        encrypted: encrypted_i64 != 0,
+        status: AttachmentStatus::parse(&status_str),
+        created_at: parse_dt(&created_str)?,
+    })
+}
+
+#[async_trait]
+impl AttachmentStore for SqliteStore {
+    async fn create_attachment(&self, attachment: Attachment) -> Result<Attachment, DbError> {
+        sqlx::query(
+            "INSERT INTO attachments (id, workspace_id, channel_id, uploader_key, filename, mime_type, size_bytes, sha256, encrypted, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .bind(attachment.id.to_string())
+        .bind(attachment.workspace_id.to_string())
+        .bind(attachment.channel_id.map(|id| id.to_string()))
+        .bind(&attachment.uploader_key)
+        .bind(&attachment.filename)
+        .bind(&attachment.mime_type)
+        .bind(i64::try_from(attachment.size_bytes).unwrap_or(i64::MAX))
+        .bind(&attachment.sha256)
+        .bind(if attachment.encrypted { 1i64 } else { 0i64 })
+        .bind(attachment.status.as_str())
+        .bind(attachment.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(attachment)
+    }
+
+    async fn get_attachment(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+    ) -> Result<Option<Attachment>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, workspace_id, channel_id, uploader_key, filename, mime_type, size_bytes, sha256, encrypted, status, created_at
+             FROM attachments
+             WHERE workspace_id = ?1 AND id = ?2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(attachment_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        row.as_ref().map(parse_attachment_row).transpose()
+    }
+
+    async fn mark_attachment_ready(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+        size_bytes: u64,
+        sha256: String,
+    ) -> Result<Attachment, DbError> {
+        let res = sqlx::query(
+            "UPDATE attachments
+             SET status = 'ready', size_bytes = ?1, sha256 = ?2
+             WHERE workspace_id = ?3 AND id = ?4",
+        )
+        .bind(i64::try_from(size_bytes).unwrap_or(i64::MAX))
+        .bind(&sha256)
+        .bind(workspace_id.to_string())
+        .bind(attachment_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("attachment {attachment_id}")));
+        }
+        self.get_attachment(workspace_id, attachment_id)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("attachment {attachment_id}")))
+    }
+
+    async fn find_ready_attachment_by_sha256(
+        &self,
+        workspace_id: EntityId,
+        sha256: &str,
+    ) -> Result<Option<Attachment>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, workspace_id, channel_id, uploader_key, filename, mime_type, size_bytes, sha256, encrypted, status, created_at
+             FROM attachments
+             WHERE workspace_id = ?1 AND sha256 = ?2 AND status = 'ready'
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )
+        .bind(workspace_id.to_string())
+        .bind(sha256)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        row.as_ref().map(parse_attachment_row).transpose()
+    }
+
+    async fn search_attachments(
+        &self,
+        workspace_id: EntityId,
+        query: &str,
+        allowed_channels: Option<&[EntityId]>,
+        limit: usize,
+    ) -> Result<Vec<Attachment>, DbError> {
+        let pattern = format!("%{}%", query.trim().to_lowercase());
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, channel_id, uploader_key, filename, mime_type, size_bytes, sha256, encrypted, status, created_at
+             FROM attachments
+             WHERE workspace_id = ?1 AND status = 'ready' AND lower(filename) LIKE ?2
+             ORDER BY created_at DESC
+             LIMIT ?3",
+        )
+        .bind(workspace_id.to_string())
+        .bind(&pattern)
+        .bind(i64::try_from(limit.clamp(1, 200).saturating_mul(2)).unwrap_or(200))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        let mut out = Vec::new();
+        for row in &rows {
+            let att = parse_attachment_row(row)?;
+            if let (Some(allowed), Some(ch_id)) = (allowed_channels, att.channel_id)
+                && !allowed.contains(&ch_id)
+            {
+                continue;
+            }
+            out.push(att);
+            if out.len() >= limit.clamp(1, 200) {
+                break;
+            }
+        }
+        Ok(out)
     }
 }

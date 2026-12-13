@@ -4,7 +4,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 pub use nyar_core::WorkspaceMemberInfo;
-use nyar_core::{Channel, EntityId, LiveCard, Message, SearchHit, User, Workspace};
+use nyar_core::{Channel, EntityId, LiveCard, Message, SearchPage, SearchSort, User, Workspace};
 use nyar_protocol::{
     CardActionCallback, ClientFrame, CreateChannelRequest, CreateWorkspaceRequest,
     EditMessageRequest, ExecuteCardActionRequest, GatewayEvent, ReactionSummary,
@@ -70,6 +70,7 @@ pub struct SessionInfo {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum GatewayUpdate {
     Connected {
         session_id: String,
@@ -402,6 +403,24 @@ impl NyarClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn list_messages_around(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        around_message_id: EntityId,
+        limit: usize,
+    ) -> Result<Vec<Message>, ClientError> {
+        let resp = self
+            .auth(self.http.get(format!(
+                "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/messages?limit={limit}&around={around_message_id}",
+                self.base_url
+            )))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn send_message(
         &self,
         workspace_id: EntityId,
@@ -494,26 +513,102 @@ impl NyarClient {
         Ok(body.get("added").and_then(|v| v.as_bool()).unwrap_or(false))
     }
 
+    pub async fn upload_attachment(
+        &self,
+        workspace_id: EntityId,
+        channel_id: Option<EntityId>,
+        filename: impl Into<String>,
+        mime_type: impl Into<String>,
+        bytes: Vec<u8>,
+        encrypted: bool,
+    ) -> Result<nyar_core::Attachment, ClientError> {
+        let sha256 = nyar_crypto::sha256_hex(&bytes);
+        let size_bytes = bytes.len() as u64;
+        let init: nyar_protocol::InitUploadResponse = self
+            .auth(self.http.post(format!(
+                "{}/v1/workspaces/{workspace_id}/blobs/init",
+                self.base_url
+            )))
+            .json(&nyar_protocol::InitUploadRequest {
+                filename: filename.into(),
+                mime_type: mime_type.into(),
+                size_bytes,
+                sha256,
+                channel_id,
+                encrypted,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        if init.already_exists {
+            return Ok(init.attachment);
+        }
+
+        let Some(upload_url) = init.upload_url else {
+            return Ok(init.attachment);
+        };
+
+        let mut put_req = if upload_url.starts_with('/') {
+            self.auth(self.http.put(format!("{}{upload_url}", self.base_url)))
+        } else {
+            // Direct presigned S3/CDN URL: never forward the nyar bearer token to external origins.
+            self.http.put(upload_url)
+        };
+        for (k, v) in init.headers {
+            put_req = put_req.header(k, v);
+        }
+        put_req.body(bytes).send().await?.error_for_status()?;
+
+        let completed: nyar_core::Attachment = self
+            .auth(self.http.post(format!(
+                "{}/v1/workspaces/{workspace_id}/blobs/{}/complete",
+                self.base_url, init.attachment.id
+            )))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(completed)
+    }
+
     pub async fn upload_blob(
         &self,
         workspace_id: EntityId,
         bytes: Vec<u8>,
     ) -> Result<String, ClientError> {
+        let att = self
+            .upload_attachment(
+                workspace_id,
+                None,
+                "attachment.bin",
+                "application/octet-stream",
+                bytes,
+                false,
+            )
+            .await?;
+        Ok(att.sha256)
+    }
+
+    pub async fn search_attachments(
+        &self,
+        workspace_id: EntityId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<nyar_core::Attachment>, ClientError> {
         let resp = self
-            .auth(self.http.post(format!(
-                "{}/v1/workspaces/{workspace_id}/blobs",
+            .auth(self.http.get(format!(
+                "{}/v1/workspaces/{workspace_id}/attachments",
                 self.base_url
             )))
-            .body(bytes)
+            .query(&[("q", query), ("limit", &limit.to_string())])
             .send()
             .await?
             .error_for_status()?;
-        let body: serde_json::Value = resp.json().await?;
-        Ok(body
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string())
+        Ok(resp.json().await?)
     }
 
     pub async fn download_blob(
@@ -579,18 +674,25 @@ impl NyarClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn search_messages(
+    pub async fn search(
         &self,
         workspace_id: EntityId,
         query: &str,
+        sort: SearchSort,
         limit: usize,
-    ) -> Result<Vec<SearchHit>, ClientError> {
+        offset: usize,
+    ) -> Result<SearchPage, ClientError> {
         let resp = self
             .auth(self.http.get(format!(
                 "{}/v1/workspaces/{workspace_id}/search",
                 self.base_url
             )))
-            .query(&[("q", query), ("limit", &limit.to_string())])
+            .query(&[
+                ("q", query),
+                ("sort", sort.as_str()),
+                ("limit", &limit.to_string()),
+                ("offset", &offset.to_string()),
+            ])
             .send()
             .await?
             .error_for_status()?;
@@ -598,11 +700,13 @@ impl NyarClient {
     }
 
     /// Runs a resilient Gateway WebSocket loop with per-workspace `RESUME` on reconnect,
+    /// exponential backoff with randomized jitter (to prevent thundering-herd `RESUME` storms),
     /// pushing live updates into `tx` until the receiver is dropped.
     pub async fn run_gateway_loop(&self, tx: mpsc::Sender<GatewayUpdate>) {
         let ws_url = self.gateway_ws_url();
         let mut session_id: Option<String> = None;
         let mut last_seq_by_ws: HashMap<EntityId, u64> = HashMap::new();
+        let mut reconnect_attempt: u32 = 0;
 
         loop {
             if tx.is_closed() {
@@ -620,7 +724,9 @@ impl NyarClient {
                 }
                 Err(err) => {
                     let _ = tx.send(GatewayUpdate::Disconnected(err.to_string())).await;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let delay = reconnect_backoff_with_jitter(reconnect_attempt);
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
             };
@@ -654,6 +760,7 @@ impl NyarClient {
                                     ServerFrame::Ready {
                                         session_id: new_session,
                                     } => {
+                                        reconnect_attempt = 0;
                                         session_id = Some(new_session.clone());
                                         if tx
                                             .send(GatewayUpdate::Connected {
@@ -714,7 +821,42 @@ impl NyarClient {
                 }
             }
 
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let delay = reconnect_backoff_with_jitter(reconnect_attempt);
+            reconnect_attempt = reconnect_attempt.saturating_add(1);
+            tokio::time::sleep(delay).await;
         }
+    }
+}
+
+/// Computes an exponential backoff duration (`1s..=30s`) perturbed by ±50% jitter using
+/// per-call OS/process entropy so mass reconnects after a server drain spread smoothly.
+pub fn reconnect_backoff_with_jitter(attempt: u32) -> Duration {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let base_ms: u64 = 1_000u64.saturating_mul(1u64 << attempt.min(5)).min(30_000);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(attempt);
+    let rand = hasher.finish();
+    // Spread across [0.5 * base_ms, 1.5 * base_ms]
+    let min_ms = base_ms / 2;
+    let span = base_ms.max(1);
+    Duration::from_millis(min_ms + (rand % span))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_grows_and_caps_within_jitter_bounds() {
+        let d0 = reconnect_backoff_with_jitter(0);
+        assert!(d0 >= Duration::from_millis(500) && d0 <= Duration::from_millis(1_500));
+
+        let d3 = reconnect_backoff_with_jitter(3);
+        assert!(d3 >= Duration::from_millis(4_000) && d3 <= Duration::from_millis(12_000));
+
+        let d20 = reconnect_backoff_with_jitter(20);
+        assert!(d20 >= Duration::from_millis(15_000) && d20 <= Duration::from_millis(45_000));
     }
 }
