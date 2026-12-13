@@ -1628,7 +1628,11 @@ impl RbacStore for SqliteStore {
         workspace_id: EntityId,
     ) -> Result<Vec<WorkspaceMemberInfo>, DbError> {
         let rows = sqlx::query(
-            "SELECT u.id, u.handle, u.display_name, r.name AS role_name
+            "SELECT u.id, u.handle,
+                    COALESCE(NULLIF(wm.display_name, ''), u.display_name) AS display_name,
+                    NULLIF(wm.nickname, '') AS nickname,
+                    NULLIF(wm.avatar_blob_sha256, '') AS avatar_blob_sha256,
+                    r.name AS role_name
              FROM workspace_members wm
              INNER JOIN users u ON u.id = wm.user_id
              LEFT JOIN member_roles mr ON mr.workspace_id = wm.workspace_id AND mr.user_id = wm.user_id
@@ -1646,6 +1650,9 @@ impl RbacStore for SqliteStore {
             let user_id = parse_id(&row.try_get::<String, _>("id").map_err(map_sqlx)?)?;
             let handle: String = row.try_get("handle").map_err(map_sqlx)?;
             let display_name: String = row.try_get("display_name").map_err(map_sqlx)?;
+            let nickname: Option<String> = row.try_get("nickname").map_err(map_sqlx)?;
+            let avatar_blob_sha256: Option<String> =
+                row.try_get("avatar_blob_sha256").map_err(map_sqlx)?;
             let role_name: Option<String> = row.try_get("role_name").map_err(map_sqlx)?;
 
             if let Some(last) = members.last_mut().filter(|m| m.user_id == user_id) {
@@ -1659,10 +1666,64 @@ impl RbacStore for SqliteStore {
                     user_id,
                     handle,
                     display_name,
+                    nickname,
+                    avatar_blob_sha256,
                     roles: role_name.into_iter().collect(),
                 });
             }
         }
         Ok(members)
+    }
+
+    async fn update_member_profile(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+        display_name: Option<Option<String>>,
+        nickname: Option<Option<String>>,
+        avatar_blob_sha256: Option<Option<String>>,
+    ) -> Result<WorkspaceMemberInfo, DbError> {
+        self.ensure_member(workspace_id, user_id).await?;
+
+        let existing = sqlx::query(
+            "SELECT display_name, nickname, avatar_blob_sha256
+             FROM workspace_members
+             WHERE workspace_id = ?1 AND user_id = ?2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(user_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| DbError::NotFound(format!("workspace member {user_id}")))?;
+
+        let cur_dn: Option<String> = existing.try_get("display_name").map_err(map_sqlx)?;
+        let cur_nick: Option<String> = existing.try_get("nickname").map_err(map_sqlx)?;
+        let cur_avatar: Option<String> =
+            existing.try_get("avatar_blob_sha256").map_err(map_sqlx)?;
+
+        let new_dn = display_name.unwrap_or(cur_dn);
+        let new_nick = nickname.unwrap_or(cur_nick);
+        let new_avatar = avatar_blob_sha256.unwrap_or(cur_avatar);
+
+        sqlx::query(
+            "UPDATE workspace_members
+             SET display_name = ?1, nickname = ?2, avatar_blob_sha256 = ?3
+             WHERE workspace_id = ?4 AND user_id = ?5",
+        )
+        .bind(&new_dn)
+        .bind(&new_nick)
+        .bind(&new_avatar)
+        .bind(workspace_id.to_string())
+        .bind(user_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        let members = self.list_workspace_members(workspace_id).await?;
+        members
+            .into_iter()
+            .find(|m| m.user_id == user_id)
+            .ok_or_else(|| DbError::NotFound(format!("workspace member {user_id}")))
     }
 }

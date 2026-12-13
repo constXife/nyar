@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use cosmic::Element;
 use cosmic::iced::{Alignment, Background, Border, Color, Length};
 use cosmic::widget;
@@ -12,7 +14,7 @@ use crate::widgets::popup::{PopupPlacement, anchored_popup, popup_card};
 use crate::widgets::{
     BtnKind, SVG_BELL, SVG_CHAT, SVG_CLOSE, SVG_GEAR, SVG_PLUS, SVG_PULSE, SVG_VOICE, TOKENS,
     alpha, brand_mark, colored_caption, elevated_box, flat_hover_button_class, h_hairline,
-    muted_caption, nyar_button, to_color, tone_caption, tone_colors, tone_pill,
+    muted_caption, nyar_button, render_avatar, to_color, tone_caption, tone_pill,
 };
 
 pub const RAIL_WIDTH: f32 = 68.0;
@@ -32,6 +34,7 @@ pub fn view_workspace_rail<'a>(
     active_tab: RailTab,
     profile_menu_open: bool,
     connection: &'a ConnectionState,
+    avatar_cache: &'a HashMap<String, widget::image::Handle>,
 ) -> Element<'a, Message> {
     let mut ws_col = widget::column::with_capacity(workspaces.len() + 1)
         .spacing(12)
@@ -155,24 +158,18 @@ pub fn view_workspace_rail<'a>(
         ConnectionState::Disconnected(_) => to_color(TOKENS.danger),
     };
 
-    let avatar_box = widget::container(widget::text::body(avatar_initial).size(16))
-        .width(Length::Fixed(42.0))
-        .height(Length::Fixed(42.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|theme: &cosmic::Theme| {
-            let (fg, bg, border) = tone_colors(theme, Tone::Brand);
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(bg)),
-                text_color: Some(fg),
-                border: Border {
-                    color: border,
-                    width: 1.0,
-                    radius: 12.0.into(),
-                },
-                ..Default::default()
-            }
-        });
+    let self_avatar_handle = active_ws
+        .avatar_blob_sha256
+        .as_deref()
+        .and_then(|sha| avatar_cache.get(sha));
+    let avatar_box = render_avatar(
+        42.0,
+        12.0,
+        avatar_initial,
+        16.0,
+        self_avatar_handle,
+        Tone::Brand,
+    );
 
     let status_dot = widget::container(widget::space::horizontal().width(Length::Fixed(0.0)))
         .width(Length::Fixed(13.0))
@@ -295,7 +292,7 @@ fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message>
         muted_caption(&format!("WORKSPACE · {}", ws.name.to_uppercase())),
         widget::text::title4(ws.display_name.as_str()).into(),
         widget::row::with_children(vec![
-            tone_pill(&format!("@{}", ws.handle), Tone::Brand),
+            tone_pill(&format!("@{}", ws.effective_handle()), Tone::Brand),
             colored_caption("●", dot_color),
             muted_caption(&ws.custom_status),
         ])
@@ -358,6 +355,7 @@ fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message>
         h_hairline(),
         status_col.into(),
         h_hairline(),
+        action_btn("Edit workspace profile", Message::OpenSettings),
         action_btn("Settings & active devices", Message::OpenSettings),
         h_hairline(),
         widget::button::custom(
@@ -626,9 +624,9 @@ pub fn view_sidebar<'a>(
                 .push(widget::container(muted_caption("No direct messages yet")).padding([2, 6]));
         } else {
             dms_col = dms_col
-                .push(member_row("alice", true, None))
-                .push(member_row("bob", true, None))
-                .push(member_row("ops-agent", true, Some("BOT")));
+                .push(member_row("alice", "alice", None, true, None))
+                .push(member_row("bob", "bob", None, true, None))
+                .push(member_row("ops-agent", "ops-agent", None, true, Some("BOT")));
         }
     }
 
@@ -666,11 +664,12 @@ pub fn view_right_panel<'a>(
     right_view: &'a RightView,
     members: &'a [WorkspaceMemberInfo],
     invite_handle: &'a str,
+    avatar_cache: &'a HashMap<String, widget::image::Handle>,
 ) -> Option<Element<'a, Message>> {
     let content = match right_view {
         RightView::Hidden => return None,
-        RightView::Members => view_members_panel(members, invite_handle),
-        RightView::Profile(username) => view_profile_panel(username, members),
+        RightView::Members => view_members_panel(members, invite_handle, avatar_cache),
+        RightView::Profile(username) => view_profile_panel(username, members, avatar_cache),
     };
 
     Some(
@@ -714,6 +713,7 @@ fn close_panel_btn<'a>() -> Element<'a, Message> {
 fn view_members_panel<'a>(
     members: &'a [WorkspaceMemberInfo],
     invite_handle: &'a str,
+    avatar_cache: &'a HashMap<String, widget::image::Handle>,
 ) -> Element<'a, Message> {
     let count_str = if members.is_empty() {
         "5".to_string()
@@ -739,20 +739,30 @@ fn view_members_panel<'a>(
     if members.is_empty() {
         col = col
             .push(colored_caption("ON-CALL — 1", to_color(TOKENS.danger)))
-            .push(member_row("alice", true, Some("@oncall")))
+            .push(member_row("alice", "alice", None, true, Some("@oncall")))
             .push(widget::space::vertical().height(Length::Fixed(6.0)))
             .push(colored_caption("ONLINE — 2", to_color(TOKENS.success)))
-            .push(member_row("bob", true, Some("@sre")))
-            .push(member_row("ops-agent", true, Some("BOT")))
+            .push(member_row("bob", "bob", None, true, Some("@sre")))
+            .push(member_row("ops-agent", "ops-agent", None, true, Some("BOT")))
             .push(widget::space::vertical().height(Length::Fixed(6.0)))
             .push(muted_caption("OFFLINE — 2"))
-            .push(member_row("charlie", false, Some("@infra")))
-            .push(member_row("dave", false, None));
+            .push(member_row("charlie", "charlie", None, false, Some("@infra")))
+            .push(member_row("dave", "dave", None, false, None));
     } else {
         col = col.push(muted_caption(&format!("WORKSPACE — {}", members.len())));
         for m in members {
             let role_tag = m.roles.first().map(|r| r.as_str());
-            col = col.push(member_row(&m.handle, true, role_tag));
+            let avatar_handle = m
+                .avatar_blob_sha256
+                .as_deref()
+                .and_then(|sha| avatar_cache.get(sha));
+            col = col.push(member_row(
+                &m.handle,
+                &m.display_name,
+                avatar_handle,
+                true,
+                role_tag,
+            ));
         }
     }
 
@@ -779,6 +789,7 @@ fn view_members_panel<'a>(
 fn view_profile_panel<'a>(
     username: &str,
     members: &'a [WorkspaceMemberInfo],
+    avatar_cache: &'a HashMap<String, widget::image::Handle>,
 ) -> Element<'a, Message> {
     let real_member = members
         .iter()
@@ -789,10 +800,16 @@ fn view_profile_panel<'a>(
         .map(|m| m.handle.clone())
         .or_else(|| mock.map(|m| m.username.to_string()))
         .unwrap_or_else(|| username.to_string());
+    let effective_nick = real_member
+        .map(|m| m.effective_handle().to_string())
+        .unwrap_or_else(|| handle_str.clone());
     let full_name = real_member
         .map(|m| m.display_name.clone())
         .or_else(|| mock.map(|m| m.full_name.to_string()))
         .unwrap_or_else(|| handle_str.clone());
+    let avatar_handle = real_member
+        .and_then(|m| m.avatar_blob_sha256.as_deref())
+        .and_then(|sha| avatar_cache.get(sha));
     let title = mock
         .map(|m| m.title.to_string())
         .unwrap_or_else(|| "Workspace member".to_string());
@@ -809,31 +826,21 @@ fn view_profile_panel<'a>(
         .unwrap_or_else(|| "Local".to_string());
     let is_bot = mock.map(|m| m.is_bot).unwrap_or(false);
 
-    let initial = handle_str
+    let initial = full_name
         .chars()
         .next()
         .unwrap_or('?')
         .to_uppercase()
         .to_string();
 
-    let big_avatar = widget::container(widget::text::title2(initial))
-        .width(Length::Fixed(52.0))
-        .height(Length::Fixed(52.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|theme: &cosmic::Theme| {
-            let (fg, bg, border) = tone_colors(theme, Tone::Brand);
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(bg)),
-                text_color: Some(fg),
-                border: Border {
-                    color: border,
-                    width: 1.0,
-                    radius: TOKENS.radius_lg.into(),
-                },
-                ..Default::default()
-            }
-        });
+    let big_avatar = render_avatar(
+        52.0,
+        TOKENS.radius_lg,
+        initial,
+        22.0,
+        avatar_handle,
+        Tone::Brand,
+    );
 
     let dot_color = if online {
         to_color(TOKENS.success)
@@ -877,10 +884,14 @@ fn view_profile_panel<'a>(
         .into(),
         h_hairline(),
         widget::row::with_children(vec![
-            big_avatar.into(),
+            big_avatar,
             widget::column::with_children(vec![
                 widget::text::title4(full_name).into(),
-                muted_caption(&format!("@{handle_str}")),
+                muted_caption(&if effective_nick != handle_str {
+                    format!("@{effective_nick} · @{handle_str}")
+                } else {
+                    format!("@{handle_str}")
+                }),
             ])
             .spacing(2)
             .into(),
@@ -1025,18 +1036,32 @@ fn sidebar_subroom_row<'a>(
         .into()
 }
 
-fn member_row<'a>(name: &str, online: bool, tag: Option<&str>) -> Element<'a, Message> {
+fn member_row<'a>(
+    handle: &str,
+    display_name: &str,
+    avatar_handle: Option<&widget::image::Handle>,
+    online: bool,
+    tag: Option<&str>,
+) -> Element<'a, Message> {
     let dot_color = if online {
         to_color(TOKENS.success)
     } else {
         to_color(TOKENS.text_muted)
     };
-    let mut row = widget::row::with_capacity(4)
+    let initial = display_name
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    let mini_avatar = render_avatar(22.0, 6.0, initial, 11.0, avatar_handle, Tone::Brand);
+    let mut row = widget::row::with_capacity(5)
         .spacing(8)
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .push(colored_caption("●", dot_color))
-        .push(widget::text::body(name.to_string()).size(15))
+        .push(mini_avatar)
+        .push(widget::text::body(display_name.to_string()).size(15))
         .push(widget::space::horizontal());
 
     if let Some(t) = tag {
@@ -1063,6 +1088,6 @@ fn member_row<'a>(name: &str, online: bool, tag: Option<&str>) -> Element<'a, Me
         .width(Length::Fill)
         .padding(0)
         .class(flat_hover_button_class(TOKENS.radius_sm))
-        .on_press(Message::OpenProfile(name.to_string()))
+        .on_press(Message::OpenProfile(handle.to_string()))
         .into()
 }

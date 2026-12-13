@@ -9,7 +9,7 @@ mod message;
 mod session;
 mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
 use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent, SearchHit};
 use nyar_protocol::{
     CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest, GatewayEvent,
-    SendMessageRequest,
+    SendMessageRequest, UpdateMemberProfileRequest,
 };
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
@@ -45,8 +45,8 @@ use crate::widgets::resize::{
 };
 use crate::widgets::{
     BtnKind, SVG_SEND, SVG_USERS, SVG_VOICE, TOKENS, alpha, colored_caption, elevated_box,
-    flat_hover_button_class, h_hairline, muted_caption, nyar_button, nyar_icon_button, to_color,
-    tone_caption, tone_pill, v_hairline,
+    flat_hover_button_class, h_hairline, muted_caption, nyar_button, nyar_icon_button,
+    render_avatar, to_color, tone_caption, tone_pill, v_hairline,
 };
 
 const WINDOW_SIZE: Size = Size::new(1280.0, 760.0);
@@ -128,6 +128,12 @@ struct App {
     workspaces: Vec<WorkspaceProfile>,
     active_workspace_idx: usize,
     workspace_members: Vec<WorkspaceMemberInfo>,
+    avatar_cache: HashMap<String, widget::image::Handle>,
+    avatar_fetching: HashSet<String>,
+    profile_edit_display_name: String,
+    profile_edit_nickname: String,
+    profile_edit_avatar_sha: Option<String>,
+    profile_saving: bool,
     invite_handle_input: String,
     creating_channel: bool,
     new_channel_name: String,
@@ -247,6 +253,12 @@ impl cosmic::Application for App {
                 workspaces: default_workspaces(),
                 active_workspace_idx: 0,
                 workspace_members: Vec::new(),
+                avatar_cache: HashMap::new(),
+                avatar_fetching: HashSet::new(),
+                profile_edit_display_name: String::new(),
+                profile_edit_nickname: String::new(),
+                profile_edit_avatar_sha: None,
+                profile_saving: false,
                 invite_handle_input: String::new(),
                 creating_channel: false,
                 new_channel_name: String::new(),
@@ -561,8 +573,13 @@ impl cosmic::Application for App {
                 }
                 self.state.set_channels(channels);
                 self.state.set_cards(cards);
+                self.sync_active_workspace_profile_from_members();
+                self.sync_profile_editor_from_active_workspace();
                 self.gateway_gen = self.gateway_gen.wrapping_add(1);
-                let mut tasks = vec![gateway_task(self.client.clone(), self.gateway_gen)];
+                let mut tasks = vec![
+                    gateway_task(self.client.clone(), self.gateway_gen),
+                    self.fetch_missing_avatars(),
+                ];
                 if let Some(channel_id) = self.state.active_channel_id {
                     tasks.push(self.fetch_messages_task(channel_id));
                 }
@@ -579,8 +596,13 @@ impl cosmic::Application for App {
                 self.center_view = CenterView::Channel;
                 self.state.set_channels(channels);
                 self.state.set_cards(cards);
+                self.sync_active_workspace_profile_from_members();
+                self.sync_profile_editor_from_active_workspace();
                 self.gateway_gen = self.gateway_gen.wrapping_add(1);
-                let mut tasks = vec![gateway_task(self.client.clone(), self.gateway_gen)];
+                let mut tasks = vec![
+                    gateway_task(self.client.clone(), self.gateway_gen),
+                    self.fetch_missing_avatars(),
+                ];
                 if let Some(channel_id) = self.state.active_channel_id {
                     tasks.push(self.fetch_messages_task(channel_id));
                 }
@@ -588,6 +610,8 @@ impl cosmic::Application for App {
             }
             Message::MembersLoaded(members) => {
                 self.workspace_members = members;
+                self.sync_active_workspace_profile_from_members();
+                return self.fetch_missing_avatars();
             }
             Message::InviteHandleChanged(val) => {
                 self.invite_handle_input = val;
@@ -931,11 +955,131 @@ impl cosmic::Application for App {
                 self.self_profile_menu_open = false;
                 self.context_menu = None;
                 self.sessions_loading = true;
+                self.sync_profile_editor_from_active_workspace();
                 let client = self.client.clone();
                 return Task::perform(
                     async move { client.list_sessions().await.map_err(|e| e.to_string()) },
                     |res| cosmic::Action::App(Message::SessionsLoaded(res)),
                 );
+            }
+            Message::ProfileDisplayNameChanged(val) => {
+                self.profile_edit_display_name = val;
+            }
+            Message::ProfileNicknameChanged(val) => {
+                self.profile_edit_nickname = val;
+            }
+            Message::PickAvatarFile => {
+                let Some(ws_id) = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .and_then(|w| w.id)
+                else {
+                    self.last_error = Some("No active workspace selected.".into());
+                    return Task::none();
+                };
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        let dialog = cosmic::dialog::file_chooser::open::Dialog::new();
+                        let resp = dialog
+                            .open_file()
+                            .await
+                            .map_err(|e| format!("Avatar picker cancelled: {e}"))?;
+                        let path = resp
+                            .url()
+                            .to_file_path()
+                            .map_err(|()| "Selected item is not a local file".to_string())?;
+                        let bytes = tokio::fs::read(&path)
+                            .await
+                            .map_err(|e| format!("Failed to read image: {e}"))?;
+                        if bytes.len() > 2 * 1024 * 1024 {
+                            return Err("Avatar image exceeds 2 MB limit".to_string());
+                        }
+                        let sha256 = client
+                            .upload_blob(ws_id, bytes.clone())
+                            .await
+                            .map_err(|e| format!("Avatar upload failed: {e}"))?;
+                        Ok((sha256, bytes))
+                    },
+                    |res| cosmic::Action::App(Message::AvatarUploaded(res)),
+                );
+            }
+            Message::AvatarUploaded(Ok((sha256, bytes))) => {
+                self.avatar_cache
+                    .insert(sha256.clone(), widget::image::Handle::from_bytes(bytes));
+                self.profile_edit_avatar_sha = Some(sha256);
+                self.last_error = None;
+                self.toast = Some("Avatar uploaded. Click Save profile to apply.".into());
+            }
+            Message::AvatarUploaded(Err(err)) => {
+                if !err.contains("cancelled") {
+                    self.last_error = Some(err);
+                }
+            }
+            Message::ClearAvatar => {
+                self.profile_edit_avatar_sha = None;
+            }
+            Message::SaveWorkspaceProfile => {
+                let Some(ws_id) = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .and_then(|w| w.id)
+                else {
+                    self.last_error = Some("No active workspace selected.".into());
+                    return Task::none();
+                };
+                self.profile_saving = true;
+                self.last_error = None;
+                let req = UpdateMemberProfileRequest {
+                    display_name: Some(self.profile_edit_display_name.trim().to_string()),
+                    nickname: Some(
+                        self.profile_edit_nickname
+                            .trim()
+                            .trim_start_matches('@')
+                            .to_lowercase(),
+                    ),
+                    avatar_blob_sha256: Some(
+                        self.profile_edit_avatar_sha.clone().unwrap_or_default(),
+                    ),
+                };
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .update_my_workspace_profile(ws_id, req)
+                            .await
+                            .map_err(|e| format!("Failed to save workspace profile: {e}"))
+                    },
+                    |res| cosmic::Action::App(Message::WorkspaceProfileSaved(res)),
+                );
+            }
+            Message::WorkspaceProfileSaved(Ok(member)) => {
+                self.profile_saving = false;
+                self.last_error = None;
+                if let Some(existing) = self
+                    .workspace_members
+                    .iter_mut()
+                    .find(|m| m.user_id == member.user_id)
+                {
+                    *existing = member;
+                } else {
+                    self.workspace_members.push(member);
+                }
+                self.sync_active_workspace_profile_from_members();
+                self.sync_profile_editor_from_active_workspace();
+                self.toast = Some("Workspace profile saved.".into());
+                return self.fetch_missing_avatars();
+            }
+            Message::WorkspaceProfileSaved(Err(err)) => {
+                self.profile_saving = false;
+                self.last_error = Some(err);
+            }
+            Message::AvatarBlobLoaded { sha256, bytes } => {
+                self.avatar_fetching.remove(&sha256);
+                if !bytes.is_empty() {
+                    self.avatar_cache
+                        .insert(sha256, widget::image::Handle::from_bytes(bytes));
+                }
             }
             Message::SessionsLoaded(Ok(sessions)) => {
                 self.sessions_loading = false;
@@ -1386,24 +1530,52 @@ impl cosmic::Application for App {
                                 GatewayEvent::CardActionExecuted { .. }
                                 | GatewayEvent::ReactionToggled { .. }
                                 | GatewayEvent::MessageDeleted { .. }
-                                | GatewayEvent::ChannelDeleted { .. } => {}
+                                | GatewayEvent::ChannelDeleted { .. }
+                                | GatewayEvent::MemberProfileUpdated { .. } => {}
                             }
+                        }
+                        let mut avatar_fetch_task = Task::none();
+                        if let GatewayEvent::MemberProfileUpdated {
+                            workspace_id,
+                            ref member,
+                        } = event
+                            && self
+                                .workspaces
+                                .get(self.active_workspace_idx)
+                                .and_then(|w| w.id)
+                                == Some(workspace_id)
+                        {
+                            if let Some(existing) = self
+                                .workspace_members
+                                .iter_mut()
+                                .find(|m| m.user_id == member.user_id)
+                            {
+                                *existing = member.clone();
+                            } else {
+                                self.workspace_members.push(member.clone());
+                            }
+                            self.sync_active_workspace_profile_from_members();
+                            avatar_fetch_task = self.fetch_missing_avatars();
                         }
                         self.state.apply_gateway_event(event);
                         if let Some((ws_id, ch_id)) = refresh_reactions {
                             let client = self.client.clone();
-                            return Task::perform(
-                                async move {
-                                    client
-                                        .list_channel_reactions(ws_id, ch_id)
-                                        .await
-                                        .unwrap_or_default()
-                                },
-                                |reactions| {
-                                    cosmic::Action::App(Message::ReactionsLoaded { reactions })
-                                },
-                            );
+                            return Task::batch(vec![
+                                avatar_fetch_task,
+                                Task::perform(
+                                    async move {
+                                        client
+                                            .list_channel_reactions(ws_id, ch_id)
+                                            .await
+                                            .unwrap_or_default()
+                                    },
+                                    |reactions| {
+                                        cosmic::Action::App(Message::ReactionsLoaded { reactions })
+                                    },
+                                ),
+                            ]);
                         }
+                        return avatar_fetch_task;
                     }
                     GatewayUpdate::ResyncRequired { reason, .. } => {
                         self.last_error = Some(format!("Resync required: {reason}"));
@@ -1457,6 +1629,7 @@ impl cosmic::Application for App {
             self.active_rail_tab,
             self.self_profile_menu_open,
             &self.state.connection,
+            &self.avatar_cache,
         );
         let sidebar = view_sidebar(
             &self.state,
@@ -1477,6 +1650,7 @@ impl cosmic::Application for App {
             &self.right_view,
             &self.workspace_members,
             &self.invite_handle_input,
+            &self.avatar_cache,
         ) {
             panes.push(v_hairline());
             panes.push(right);
@@ -1777,6 +1951,8 @@ impl App {
                     is_hovered,
                     menu_anchor,
                     reactions,
+                    &self.workspace_members,
+                    &self.avatar_cache,
                 ));
             }
         }
@@ -1922,15 +2098,191 @@ impl App {
         .into()
     }
 
+    fn sync_active_workspace_profile_from_members(&mut self) {
+        let Some(active_ws) = self.workspaces.get_mut(self.active_workspace_idx) else {
+            return;
+        };
+        if let Some(me) = self
+            .workspace_members
+            .iter()
+            .find(|m| m.handle.eq_ignore_ascii_case(&self.state.username))
+        {
+            active_ws.display_name = me.display_name.clone();
+            active_ws.handle = me.handle.clone();
+            active_ws.nickname = me.nickname.clone();
+            active_ws.avatar_blob_sha256 = me.avatar_blob_sha256.clone();
+        }
+    }
+
+    fn sync_profile_editor_from_active_workspace(&mut self) {
+        if let Some(ws) = self.workspaces.get(self.active_workspace_idx) {
+            self.profile_edit_display_name = ws.display_name.clone();
+            self.profile_edit_nickname = ws.nickname.clone().unwrap_or_default();
+            self.profile_edit_avatar_sha = ws.avatar_blob_sha256.clone();
+        }
+    }
+
+    fn fetch_missing_avatars(&mut self) -> Task<Message> {
+        let Some(ws_id) = self
+            .workspaces
+            .get(self.active_workspace_idx)
+            .and_then(|w| w.id)
+        else {
+            return Task::none();
+        };
+        let mut to_fetch = Vec::new();
+        for m in &self.workspace_members {
+            if let Some(ref sha) = m.avatar_blob_sha256
+                && !sha.is_empty()
+                && !self.avatar_cache.contains_key(sha)
+                && self.avatar_fetching.insert(sha.clone())
+            {
+                to_fetch.push(sha.clone());
+            }
+        }
+        if let Some(ref sha) = self.profile_edit_avatar_sha
+            && !sha.is_empty()
+            && !self.avatar_cache.contains_key(sha)
+            && self.avatar_fetching.insert(sha.clone())
+        {
+            to_fetch.push(sha.clone());
+        }
+        if to_fetch.is_empty() {
+            return Task::none();
+        }
+        let tasks = to_fetch
+            .into_iter()
+            .map(|sha256| {
+                let client = self.client.clone();
+                Task::perform(
+                    async move {
+                        let bytes = client
+                            .download_blob(ws_id, &sha256)
+                            .await
+                            .unwrap_or_default();
+                        (sha256, bytes)
+                    },
+                    |(sha256, bytes)| {
+                        cosmic::Action::App(Message::AvatarBlobLoaded { sha256, bytes })
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        Task::batch(tasks)
+    }
+
     fn view_settings_center(&self) -> Element<'_, Message> {
+        let active_ws = self
+            .workspaces
+            .get(self.active_workspace_idx)
+            .unwrap_or(&self.workspaces[0]);
+
         let header = widget::row::with_children(vec![
             nyar_button("← Back", BtnKind::Subtle, Message::BackToChannel),
-            widget::text::title3("Settings & Active Devices").into(),
+            widget::text::title3("Settings & Workspace Profile").into(),
             widget::space::horizontal().into(),
             nyar_button("Refresh", BtnKind::Subtle, Message::OpenSettings),
         ])
         .spacing(12)
         .align_y(Alignment::Center);
+
+        let preview_name = if self.profile_edit_display_name.trim().is_empty() {
+            active_ws.handle.as_str()
+        } else {
+            self.profile_edit_display_name.trim()
+        };
+        let preview_initial = preview_name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
+        let preview_avatar_handle = self
+            .profile_edit_avatar_sha
+            .as_deref()
+            .and_then(|sha| self.avatar_cache.get(sha));
+        let preview_avatar = render_avatar(
+            56.0,
+            TOKENS.radius_lg,
+            preview_initial,
+            22.0,
+            preview_avatar_handle,
+            Tone::Brand,
+        );
+
+        let mut avatar_actions = widget::row::with_children(vec![nyar_button(
+            "Upload avatar",
+            BtnKind::Subtle,
+            Message::PickAvatarFile,
+        )])
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if self.profile_edit_avatar_sha.is_some() {
+            avatar_actions = avatar_actions.push(nyar_button(
+                "Remove",
+                BtnKind::Danger,
+                Message::ClearAvatar,
+            ));
+        }
+
+        let save_label = if self.profile_saving {
+            "Saving..."
+        } else {
+            "Save profile"
+        };
+
+        let profile_section = widget::container(
+            widget::column::with_children(vec![
+                muted_caption(&format!(
+                    "WORKSPACE PROFILE · {}",
+                    active_ws.name.to_uppercase()
+                )),
+                widget::row::with_children(vec![
+                    preview_avatar,
+                    widget::column::with_children(vec![
+                        avatar_actions.into(),
+                        muted_caption("PNG, JPEG, or WebP up to 2 MB. Scoped to this workspace."),
+                    ])
+                    .spacing(6)
+                    .into(),
+                ])
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .into(),
+                widget::column::with_children(vec![
+                    muted_caption("DISPLAY NAME"),
+                    widget::text_input(&active_ws.handle, &self.profile_edit_display_name)
+                        .on_input(Message::ProfileDisplayNameChanged)
+                        .on_submit(|_| Message::SaveWorkspaceProfile)
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(4)
+                .into(),
+                widget::column::with_children(vec![
+                    muted_caption("WORKSPACE NICKNAME (OPTIONAL)"),
+                    widget::text_input("workspace_nick (optional)", &self.profile_edit_nickname)
+                    .on_input(Message::ProfileNicknameChanged)
+                    .on_submit(|_| Message::SaveWorkspaceProfile)
+                    .width(Length::Fill)
+                    .into(),
+                ])
+                .spacing(4)
+                .into(),
+                widget::row::with_children(vec![
+                    nyar_button(save_label, BtnKind::Primary, Message::SaveWorkspaceProfile),
+                    widget::space::horizontal().into(),
+                    muted_caption(&format!("Global account: @{}", active_ws.handle)),
+                ])
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+            ])
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding(14)
+        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md));
 
         let theme_section = widget::container(
             widget::column::with_children(vec![
@@ -2037,15 +2389,25 @@ impl App {
             }
         }
 
-        let mut content = widget::column::with_children(vec![
-            header.into(),
+        let body = widget::column::with_children(vec![
+            profile_section.into(),
             h_hairline(),
             theme_section.into(),
             h_hairline(),
-            widget::scrollable(sessions_col).height(Length::Fill).into(),
+            sessions_col.into(),
         ])
         .spacing(12);
 
+        let mut content = widget::column::with_children(vec![
+            header.into(),
+            h_hairline(),
+            widget::scrollable(body).height(Length::Fill).into(),
+        ])
+        .spacing(12);
+
+        if let Some(ref err) = self.last_error {
+            content = content.push(tone_caption(err, Tone::Danger));
+        }
         if let Some(ref toast) = self.toast {
             content = content.push(tone_caption(toast, Tone::Brand));
         }

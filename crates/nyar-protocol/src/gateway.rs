@@ -1,4 +1,4 @@
-use nyar_core::{AttentionLevel, EntityId, LiveCard, Message};
+use nyar_core::{AttentionLevel, EntityId, LiveCard, Message, WorkspaceMemberInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::CardActionCallback;
@@ -77,5 +77,9 @@ pub enum GatewayEvent {
     ChannelDeleted {
         workspace_id: EntityId,
         channel_id: EntityId,
+    },
+    MemberProfileUpdated {
+        workspace_id: EntityId,
+        member: WorkspaceMemberInfo,
     },
 }

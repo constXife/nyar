@@ -3,11 +3,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
+pub use nyar_core::WorkspaceMemberInfo;
 use nyar_core::{Channel, EntityId, LiveCard, Message, SearchHit, User, Workspace};
 use nyar_protocol::{
     CardActionCallback, ClientFrame, CreateChannelRequest, CreateWorkspaceRequest,
     EditMessageRequest, ExecuteCardActionRequest, GatewayEvent, ReactionSummary,
-    SendMessageRequest, ServerFrame, ToggleReactionRequest, UpsertCardRequest,
+    SendMessageRequest, ServerFrame, ToggleReactionRequest, UpdateMemberProfileRequest,
+    UpsertCardRequest,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -65,14 +67,6 @@ pub struct SessionInfo {
     pub last_seen_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub is_current: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceMemberInfo {
-    pub user_id: EntityId,
-    pub handle: String,
-    pub display_name: String,
-    pub roles: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -312,6 +306,23 @@ impl NyarClient {
         Ok(())
     }
 
+    pub async fn update_my_workspace_profile(
+        &self,
+        workspace_id: EntityId,
+        req: UpdateMemberProfileRequest,
+    ) -> Result<WorkspaceMemberInfo, ClientError> {
+        let resp = self
+            .auth(self.http.patch(format!(
+                "{}/v1/workspaces/{workspace_id}/members/me/profile",
+                self.base_url
+            )))
+            .json(&req)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn open_dm(
         &self,
         workspace_id: EntityId,
@@ -503,6 +514,22 @@ impl NyarClient {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string())
+    }
+
+    pub async fn download_blob(
+        &self,
+        workspace_id: EntityId,
+        sha256: &str,
+    ) -> Result<Vec<u8>, ClientError> {
+        let resp = self
+            .auth(self.http.get(format!(
+                "{}/v1/workspaces/{workspace_id}/blobs/{sha256}",
+                self.base_url
+            )))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
     }
 
     pub async fn list_cards(&self, workspace_id: EntityId) -> Result<Vec<LiveCard>, ClientError> {

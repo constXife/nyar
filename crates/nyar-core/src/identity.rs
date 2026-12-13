@@ -72,7 +72,36 @@ pub struct WorkspaceMember {
     pub status: MemberStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_blob_sha256: Option<String>,
     pub joined_at: DateTime<Utc>,
+}
+
+/// Workspace member summary with resolved per-workspace profile fields and role names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMemberInfo {
+    pub user_id: EntityId,
+    pub handle: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_blob_sha256: Option<String>,
+    pub roles: Vec<String>,
+}
+
+impl WorkspaceMemberInfo {
+    /// Returns the workspace-scoped nickname if set, otherwise the global handle.
+    pub fn effective_handle(&self) -> &str {
+        self.nickname
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.handle)
+    }
 }
 
 /// Authentication identity link (local password/passkey, OIDC, SAML, SCIM).

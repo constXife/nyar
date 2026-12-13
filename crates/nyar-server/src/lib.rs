@@ -28,7 +28,7 @@ use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
     CardActionCallback, CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest,
     ExecuteCardActionRequest, GatewayEvent, ReactionSummary, SendMessageRequest,
-    ToggleReactionRequest, UpsertCardRequest,
+    ToggleReactionRequest, UpdateMemberProfileRequest, UpsertCardRequest,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -375,6 +375,10 @@ pub fn router(services: ServerServices) -> Router {
         .route(
             "/v1/workspaces/{workspace_id}/members",
             get(list_workspace_members).post(add_workspace_member),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/members/me/profile",
+            axum::routing::patch(update_my_workspace_profile),
         )
         .route("/v1/workspaces/{workspace_id}/dms", post(open_dm_channel))
         .route(
@@ -1135,6 +1139,105 @@ async fn add_workspace_member(
         .await
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn update_my_workspace_profile(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+    Json(req): Json<UpdateMemberProfileRequest>,
+) -> Result<Json<WorkspaceMemberInfo>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
+    let ActorRef::User { id: user_id, .. } = ctx.actor else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+
+    let display_name = match req.display_name {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else if trimmed.chars().count() > 64 {
+                return Err(StatusCode::BAD_REQUEST);
+            } else {
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    };
+
+    let nickname = match req.nickname {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim().trim_start_matches('@').to_lowercase();
+            if trimmed.is_empty() {
+                Some(None)
+            } else if !is_valid_handle(&trimmed) {
+                return Err(StatusCode::BAD_REQUEST);
+            } else {
+                Some(Some(trimmed))
+            }
+        }
+    };
+
+    let avatar_blob_sha256 = match req.avatar_blob_sha256 {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim().to_lowercase();
+            if trimmed.is_empty() {
+                Some(None)
+            } else if !is_valid_sha256(&trimmed) {
+                return Err(StatusCode::BAD_REQUEST);
+            } else {
+                Some(Some(trimmed))
+            }
+        }
+    };
+
+    let updated = state
+        .services
+        .rbac
+        .update_member_profile(ws_id, user_id, display_name, nickname, avatar_blob_sha256)
+        .await
+        .map_err(|e| match e {
+            DbError::NotFound(_) => StatusCode::NOT_FOUND,
+            DbError::Conflict(_) => StatusCode::CONFLICT,
+            DbError::Internal(msg) => {
+                tracing::error!(error = %msg, "update_member_profile failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+
+    let payload = GatewayEvent::MemberProfileUpdated {
+        workspace_id: ws_id,
+        member: updated.clone(),
+    };
+    if let Ok(payload_json) = serde_json::to_string(&payload)
+        && let Ok(rec) = state
+            .services
+            .events
+            .append_workspace_event(ws_id, "member_profile_updated", payload_json)
+            .await
+    {
+        state
+            .services
+            .bus
+            .publish(SequencedEvent {
+                workspace_id: ws_id,
+                seq: rec.seq,
+                payload,
+            })
+            .await;
+    }
+
+    Ok(Json(updated))
 }
 
 async fn open_dm_channel(
@@ -3341,5 +3444,189 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(login.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn workspace_scoped_member_profile_update_and_isolation() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let services = ServerServices::from_store(store.clone())
+            .with_auth(Arc::new(DbAuthProvider::new(store.clone())))
+            .with_authorizer(Arc::new(DbAuthorizer::new(store)));
+        let app = router(services);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        // Register user Alice with global display name "Alice Global"
+        let reg: serde_json::Value = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "display_name": "Alice Global",
+                "password": "alice-strong-password"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = reg["access_token"].as_str().unwrap().to_string();
+
+        // Create two workspaces: ws_a and ws_b
+        let ws_a: Workspace = http
+            .post(format!("http://{addr}/v1/workspaces"))
+            .bearer_auth(&token)
+            .json(&CreateWorkspaceRequest {
+                slug: "ops-a".into(),
+                name: "Ops A".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_b: Workspace = http
+            .post(format!("http://{addr}/v1/workspaces"))
+            .bearer_auth(&token)
+            .json(&CreateWorkspaceRequest {
+                slug: "ops-b".into(),
+                name: "Ops B".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Upload an avatar blob in ws_a
+        let blob_resp: serde_json::Value = http
+            .post(format!("http://{addr}/v1/workspaces/{}/blobs", ws_a.id))
+            .bearer_auth(&token)
+            .body(vec![0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let avatar_sha = blob_resp["sha256"].as_str().unwrap().to_string();
+
+        // Update profile in ws_a
+        let updated: WorkspaceMemberInfo = http
+            .patch(format!(
+                "http://{addr}/v1/workspaces/{}/members/me/profile",
+                ws_a.id
+            ))
+            .bearer_auth(&token)
+            .json(&UpdateMemberProfileRequest {
+                display_name: Some("Alice On-Call".into()),
+                nickname: Some("@alice_sre".into()),
+                avatar_blob_sha256: Some(avatar_sha.clone()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated.handle, "alice");
+        assert_eq!(updated.display_name, "Alice On-Call");
+        assert_eq!(updated.nickname.as_deref(), Some("alice_sre"));
+        assert_eq!(
+            updated.avatar_blob_sha256.as_deref(),
+            Some(avatar_sha.as_str())
+        );
+
+        // Verify ws_b still has global profile (isolated per workspace)
+        let members_b: Vec<WorkspaceMemberInfo> = http
+            .get(format!("http://{addr}/v1/workspaces/{}/members", ws_b.id))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(members_b.len(), 1);
+        assert_eq!(members_b[0].display_name, "Alice Global");
+        assert_eq!(members_b[0].nickname, None);
+        assert_eq!(members_b[0].avatar_blob_sha256, None);
+
+        // Invalid nickname or sha256 returns 400
+        let bad_nick = http
+            .patch(format!(
+                "http://{addr}/v1/workspaces/{}/members/me/profile",
+                ws_a.id
+            ))
+            .bearer_auth(&token)
+            .json(&UpdateMemberProfileRequest {
+                display_name: None,
+                nickname: Some("bad nick!".into()),
+                avatar_blob_sha256: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_nick.status(), StatusCode::BAD_REQUEST);
+
+        let bad_sha = http
+            .patch(format!(
+                "http://{addr}/v1/workspaces/{}/members/me/profile",
+                ws_a.id
+            ))
+            .bearer_auth(&token)
+            .json(&UpdateMemberProfileRequest {
+                display_name: None,
+                nickname: None,
+                avatar_blob_sha256: Some("not-a-sha256".into()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sha.status(), StatusCode::BAD_REQUEST);
+
+        // Clearing overrides reverts display_name to global and clears nickname + avatar
+        let cleared: WorkspaceMemberInfo = http
+            .patch(format!(
+                "http://{addr}/v1/workspaces/{}/members/me/profile",
+                ws_a.id
+            ))
+            .bearer_auth(&token)
+            .json(&UpdateMemberProfileRequest {
+                display_name: Some(String::new()),
+                nickname: Some(String::new()),
+                avatar_blob_sha256: Some(String::new()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cleared.display_name, "Alice Global");
+        assert_eq!(cleared.nickname, None);
+        assert_eq!(cleared.avatar_blob_sha256, None);
     }
 }

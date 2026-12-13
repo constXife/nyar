@@ -23,6 +23,7 @@ fn event_channel_id(event: &GatewayEvent) -> Option<EntityId> {
         GatewayEvent::ReactionToggled { channel_id, .. }
         | GatewayEvent::MessageDeleted { channel_id, .. }
         | GatewayEvent::ChannelDeleted { channel_id, .. } => Some(*channel_id),
+        GatewayEvent::MemberProfileUpdated { .. } => None,
     }
 }
 

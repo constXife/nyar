@@ -247,14 +247,7 @@ pub trait AuthStore: Send + Sync {
     ) -> Result<(), DbError>;
 }
 
-/// Workspace member summary with resolved role names.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WorkspaceMemberInfo {
-    pub user_id: EntityId,
-    pub handle: String,
-    pub display_name: String,
-    pub roles: Vec<String>,
-}
+pub use nyar_core::WorkspaceMemberInfo;
 
 #[async_trait]
 pub trait RbacStore: Send + Sync {
@@ -302,4 +295,15 @@ pub trait RbacStore: Send + Sync {
         &self,
         workspace_id: EntityId,
     ) -> Result<Vec<WorkspaceMemberInfo>, DbError>;
+
+    /// Updates per-workspace profile overrides for a member.
+    /// Outer `Option`: `None` keeps current value; `Some(None)` clears override; `Some(Some(v))` sets override.
+    async fn update_member_profile(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+        display_name: Option<Option<String>>,
+        nickname: Option<Option<String>>,
+        avatar_blob_sha256: Option<Option<String>>,
+    ) -> Result<WorkspaceMemberInfo, DbError>;
 }

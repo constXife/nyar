@@ -22,6 +22,15 @@ type MemberRoleMap = HashMap<(EntityId, EntityId), HashSet<EntityId>>;
 type OverrideMap = HashMap<(EntityId, EntityId), ChannelOverride>;
 type ReactionMap = HashMap<(EntityId, EntityId), Vec<ReactionRecord>>;
 
+#[derive(Debug, Clone, Default)]
+struct MemberProfileOverride {
+    display_name: Option<String>,
+    nickname: Option<String>,
+    avatar_blob_sha256: Option<String>,
+}
+
+type MemberMap = HashMap<(EntityId, EntityId), MemberProfileOverride>;
+
 /// Lightweight in-memory store for unit tests and local UX demo (`NYAR_DEMO=1`).
 #[derive(Debug, Clone)]
 pub struct InMemoryStore {
@@ -37,7 +46,7 @@ pub struct InMemoryStore {
     sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
     app_tokens: Arc<RwLock<HashMap<String, AppTokenRecord>>>,
     roles: Arc<RwLock<HashMap<(EntityId, String), Role>>>,
-    members: Arc<RwLock<HashSet<(EntityId, EntityId)>>>,
+    members: Arc<RwLock<MemberMap>>,
     member_roles: Arc<RwLock<MemberRoleMap>>,
     channel_overrides: Arc<RwLock<OverrideMap>>,
     reactions: Arc<RwLock<ReactionMap>>,
@@ -74,7 +83,7 @@ impl Default for InMemoryStore {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             app_tokens: Arc::new(RwLock::new(HashMap::new())),
             roles: Arc::new(RwLock::new(HashMap::new())),
-            members: Arc::new(RwLock::new(HashSet::new())),
+            members: Arc::new(RwLock::new(HashMap::new())),
             member_roles: Arc::new(RwLock::new(HashMap::new())),
             channel_overrides: Arc::new(RwLock::new(HashMap::new())),
             reactions: Arc::new(RwLock::new(HashMap::new())),
@@ -322,7 +331,7 @@ impl InMemoryStore {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             app_tokens: Arc::new(RwLock::new(HashMap::new())),
             roles: Arc::new(RwLock::new(HashMap::new())),
-            members: Arc::new(RwLock::new(HashSet::new())),
+            members: Arc::new(RwLock::new(HashMap::new())),
             member_roles: Arc::new(RwLock::new(HashMap::new())),
             channel_overrides: Arc::new(RwLock::new(HashMap::new())),
             reactions: Arc::new(RwLock::new(HashMap::new())),
@@ -941,13 +950,17 @@ impl RbacStore for InMemoryStore {
         workspace_id: EntityId,
         user_id: EntityId,
     ) -> Result<(), DbError> {
-        self.members.write().await.insert((workspace_id, user_id));
+        self.members
+            .write()
+            .await
+            .entry((workspace_id, user_id))
+            .or_default();
         Ok(())
     }
 
     async fn count_members(&self, workspace_id: EntityId) -> Result<u64, DbError> {
         let guard = self.members.read().await;
-        Ok(guard.iter().filter(|(ws, _)| *ws == workspace_id).count() as u64)
+        Ok(guard.keys().filter(|(ws, _)| *ws == workspace_id).count() as u64)
     }
 
     async fn assign_role(
@@ -1053,7 +1066,7 @@ impl RbacStore for InMemoryStore {
         let roles = self.roles.read().await;
 
         let mut out = Vec::new();
-        for &(ws_id, user_id) in members.iter() {
+        for (&(ws_id, user_id), profile) in members.iter() {
             if ws_id != workspace_id {
                 continue;
             }
@@ -1070,14 +1083,50 @@ impl RbacStore for InMemoryStore {
                 .map(|r| r.name.clone())
                 .collect();
             role_names.sort();
+            let display_name = profile
+                .display_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| user.display_name.clone());
             out.push(WorkspaceMemberInfo {
                 user_id: user.id,
                 handle: user.handle.clone(),
-                display_name: user.display_name.clone(),
+                display_name,
+                nickname: profile.nickname.clone().filter(|s| !s.is_empty()),
+                avatar_blob_sha256: profile.avatar_blob_sha256.clone().filter(|s| !s.is_empty()),
                 roles: role_names,
             });
         }
         out.sort_by(|a, b| a.handle.cmp(&b.handle));
         Ok(out)
+    }
+
+    async fn update_member_profile(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+        display_name: Option<Option<String>>,
+        nickname: Option<Option<String>>,
+        avatar_blob_sha256: Option<Option<String>>,
+    ) -> Result<WorkspaceMemberInfo, DbError> {
+        {
+            let mut members = self.members.write().await;
+            let entry = members.entry((workspace_id, user_id)).or_default();
+            if let Some(dn) = display_name {
+                entry.display_name = dn;
+            }
+            if let Some(nick) = nickname {
+                entry.nickname = nick;
+            }
+            if let Some(avatar) = avatar_blob_sha256 {
+                entry.avatar_blob_sha256 = avatar;
+            }
+        }
+        let members = self.list_workspace_members(workspace_id).await?;
+        members
+            .into_iter()
+            .find(|m| m.user_id == user_id)
+            .ok_or_else(|| DbError::NotFound(format!("workspace member {user_id}")))
     }
 }

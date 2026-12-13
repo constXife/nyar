@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+
 use cosmic::Element;
-use cosmic::iced::{Alignment, Background, Border, Color, Length};
+use cosmic::iced::{Alignment, Background, Color, Length};
 use cosmic::widget;
+use nyar_client::WorkspaceMemberInfo;
 use nyar_core::Message as ChatMessage;
 use nyar_ui_core::Tone;
 
@@ -8,7 +11,7 @@ use crate::message::{MenuAnchor, Message};
 use crate::widgets::popup::{PopupPlacement, anchored_popup, context_menu_popup, popup_card};
 use crate::widgets::{
     TOKENS, alpha, elevated_box, flat_hover_button_class, h_hairline, muted_caption,
-    quick_emoji_btn, to_color, tone_colors, tone_pill,
+    quick_emoji_btn, render_avatar, to_color, tone_pill,
 };
 
 pub fn view_message_row<'a>(
@@ -17,50 +20,51 @@ pub fn view_message_row<'a>(
     is_hovered: bool,
     menu_anchor: Option<MenuAnchor>,
     reactions: &'a [(String, u32, bool)],
+    members: &'a [WorkspaceMemberInfo],
+    avatar_cache: &'a HashMap<String, widget::image::Handle>,
 ) -> Element<'a, Message> {
     let is_menu_open = menu_anchor.is_some();
-    let author_name = msg.author.display_name().to_string();
+    let author_handle = msg.author.display_name().to_string();
+    let member = members
+        .iter()
+        .find(|m| m.handle.eq_ignore_ascii_case(&author_handle));
+    let author_label = member
+        .map(|m| m.display_name.clone())
+        .unwrap_or_else(|| author_handle.clone());
+    let avatar_handle = member
+        .and_then(|m| m.avatar_blob_sha256.as_deref())
+        .and_then(|sha| avatar_cache.get(sha));
     let body_text = msg
         .content
         .as_plaintext()
         .unwrap_or("[encrypted message]")
         .to_string();
-    let initial = author_name
+    let initial = author_label
         .chars()
         .next()
         .unwrap_or('?')
         .to_uppercase()
         .to_string();
 
-    let avatar_box = widget::container(widget::text::body(initial).size(15))
-        .width(Length::Fixed(36.0))
-        .height(Length::Fixed(36.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|theme: &cosmic::Theme| {
-            let (fg, bg, border) = tone_colors(theme, Tone::Brand);
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(bg)),
-                text_color: Some(fg),
-                border: Border {
-                    color: border,
-                    width: 1.0,
-                    radius: TOKENS.radius_md.into(),
-                },
-                ..Default::default()
-            }
-        });
+    let avatar_box = render_avatar(
+        36.0,
+        TOKENS.radius_md,
+        initial,
+        15.0,
+        avatar_handle,
+        Tone::Brand,
+    );
     let avatar = widget::button::custom(avatar_box)
         .padding(0)
         .class(flat_hover_button_class(TOKENS.radius_md))
-        .on_press(Message::OpenProfile(author_name.clone()));
+        .on_press(Message::OpenProfile(author_handle.clone()));
 
     let msg_id = msg.id;
 
     let mut header_row = widget::row::with_children(vec![
-        widget::button::link(author_name.clone())
+        widget::button::link(author_label)
             .padding(0)
-            .on_press(Message::OpenProfile(author_name))
+            .on_press(Message::OpenProfile(author_handle))
             .into(),
         muted_caption(&msg.created_at.format("%H:%M").to_string()),
         widget::space::horizontal().into(),

@@ -47,3 +47,15 @@ pub struct ReactionSummary {
     pub count: u32,
     pub reacted_by_me: bool,
 }
+
+/// Request to update the authenticated user's profile within a workspace.
+/// `None` leaves the field unchanged; `Some("")` clears the workspace override.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMemberProfileRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_blob_sha256: Option<String>,
+}

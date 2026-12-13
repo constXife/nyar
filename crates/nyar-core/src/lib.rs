@@ -13,7 +13,7 @@ pub use event::{ReadCursor, SearchHit, WorkspaceEventRecord};
 pub use id::EntityId;
 pub use identity::{
     ActorRef, App, AppCapability, AppInstallation, MemberStatus, Role, User, UserIdentity,
-    WorkspaceMember,
+    WorkspaceMember, WorkspaceMemberInfo,
 };
 pub use rbac::{AuthContext, ChannelOverride, Permissions, evaluate_rbac};
 

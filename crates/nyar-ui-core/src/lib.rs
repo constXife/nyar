@@ -107,7 +107,9 @@ impl AppState {
                     self.active_channel_id = self.channels.first().map(|c| c.id);
                 }
             }
-            GatewayEvent::CardActionExecuted { .. } | GatewayEvent::ReactionToggled { .. } => {}
+            GatewayEvent::CardActionExecuted { .. }
+            | GatewayEvent::ReactionToggled { .. }
+            | GatewayEvent::MemberProfileUpdated { .. } => {}
         }
     }
 

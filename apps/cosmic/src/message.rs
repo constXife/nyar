@@ -69,6 +69,8 @@ pub struct WorkspaceProfile {
     pub use_logo: bool,
     pub display_name: String,
     pub handle: String,
+    pub nickname: Option<String>,
+    pub avatar_blob_sha256: Option<String>,
     pub custom_status: String,
     pub presence: PresenceStatus,
     pub has_urgent_alert: bool,
@@ -90,10 +92,19 @@ impl WorkspaceProfile {
             use_logo: idx == 0,
             display_name: handle.to_string(),
             handle: handle.to_string(),
+            nickname: None,
+            avatar_blob_sha256: None,
             custom_status: "Connected".to_string(),
             presence: PresenceStatus::Online,
             has_urgent_alert: false,
         }
+    }
+
+    pub fn effective_handle(&self) -> &str {
+        self.nickname
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.handle)
     }
 }
 
@@ -105,6 +116,8 @@ pub fn default_workspaces() -> Vec<WorkspaceProfile> {
         use_logo: true,
         display_name: "alice".into(),
         handle: "alice".into(),
+        nickname: None,
+        avatar_blob_sha256: None,
         custom_status: "Connecting...".into(),
         presence: PresenceStatus::Online,
         has_urgent_alert: false,
@@ -216,6 +229,17 @@ pub enum Message {
     SendThreadReply,
     ToggleSearch,
     OpenSettings,
+    ProfileDisplayNameChanged(String),
+    ProfileNicknameChanged(String),
+    PickAvatarFile,
+    AvatarUploaded(Result<(String, Vec<u8>), String>),
+    ClearAvatar,
+    SaveWorkspaceProfile,
+    WorkspaceProfileSaved(Result<WorkspaceMemberInfo, String>),
+    AvatarBlobLoaded {
+        sha256: String,
+        bytes: Vec<u8>,
+    },
     SessionsLoaded(Result<Vec<SessionInfo>, String>),
     RevokeSession(EntityId),
     RevokeOtherSessions,

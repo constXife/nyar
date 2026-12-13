@@ -107,6 +107,60 @@ pub fn brand_mark<'a>() -> Element<'a, Message> {
         .into()
 }
 
+pub fn render_avatar<'a>(
+    size: f32,
+    radius: f32,
+    initial: String,
+    font_size: f32,
+    image_handle: Option<&widget::image::Handle>,
+    tone: Tone,
+) -> Element<'a, Message> {
+    if let Some(handle) = image_handle {
+        widget::container(
+            widget::image(handle.clone())
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .content_fit(cosmic::iced::ContentFit::Cover),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .clip(true)
+        .style(move |theme: &cosmic::Theme| {
+            let (_, bg, border) = tone_colors(theme, tone);
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: radius.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+    } else {
+        widget::container(widget::text::body(initial).size(font_size))
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |theme: &cosmic::Theme| {
+                let (fg, bg, border) = tone_colors(theme, tone);
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: Some(fg),
+                    border: Border {
+                        color: border,
+                        width: 1.0,
+                        radius: radius.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .into()
+    }
+}
+
 pub fn nyar_button<'a>(label: &str, kind: BtnKind, on_press: Message) -> Element<'a, Message> {
     let content = widget::container(widget::text::body(label.to_string()).size(14))
         .padding([8, 14])
