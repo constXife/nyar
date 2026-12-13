@@ -12,7 +12,7 @@ use sqlx::{Row, SqlitePool};
 
 use crate::traits::{
     AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, RbacStore,
-    ReactionRecord, SearchStore, SessionRecord, WorkspaceStore,
+    ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
 };
 
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
@@ -1168,6 +1168,25 @@ impl AuthStore for SqliteStore {
         .transpose()
     }
 
+    async fn get_user_by_handle(&self, handle: &str) -> Result<Option<User>, DbError> {
+        let row =
+            sqlx::query("SELECT id, handle, display_name, created_at FROM users WHERE handle = ?1")
+                .bind(handle)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx)?;
+
+        row.map(|r| {
+            Ok(User {
+                id: parse_id(&r.try_get::<String, _>("id").map_err(map_sqlx)?)?,
+                handle: r.try_get("handle").map_err(map_sqlx)?,
+                display_name: r.try_get("display_name").map_err(map_sqlx)?,
+                created_at: parse_dt(&r.try_get::<String, _>("created_at").map_err(map_sqlx)?)?,
+            })
+        })
+        .transpose()
+    }
+
     async fn count_users(&self) -> Result<u64, DbError> {
         let row = sqlx::query("SELECT COUNT(*) AS cnt FROM users")
             .fetch_one(&self.pool)
@@ -1602,5 +1621,48 @@ impl RbacStore for SqliteStore {
             })
             .await?;
         Ok((owner, member))
+    }
+
+    async fn list_workspace_members(
+        &self,
+        workspace_id: EntityId,
+    ) -> Result<Vec<WorkspaceMemberInfo>, DbError> {
+        let rows = sqlx::query(
+            "SELECT u.id, u.handle, u.display_name, r.name AS role_name
+             FROM workspace_members wm
+             INNER JOIN users u ON u.id = wm.user_id
+             LEFT JOIN member_roles mr ON mr.workspace_id = wm.workspace_id AND mr.user_id = wm.user_id
+             LEFT JOIN roles r ON r.id = mr.role_id
+             WHERE wm.workspace_id = ?1
+             ORDER BY u.handle ASC, r.name ASC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        let mut members: Vec<WorkspaceMemberInfo> = Vec::new();
+        for row in rows {
+            let user_id = parse_id(&row.try_get::<String, _>("id").map_err(map_sqlx)?)?;
+            let handle: String = row.try_get("handle").map_err(map_sqlx)?;
+            let display_name: String = row.try_get("display_name").map_err(map_sqlx)?;
+            let role_name: Option<String> = row.try_get("role_name").map_err(map_sqlx)?;
+
+            if let Some(last) = members.last_mut().filter(|m| m.user_id == user_id) {
+                if let Some(rn) = role_name
+                    && !last.roles.contains(&rn)
+                {
+                    last.roles.push(rn);
+                }
+            } else {
+                members.push(WorkspaceMemberInfo {
+                    user_id,
+                    handle,
+                    display_name,
+                    roles: role_name.into_iter().collect(),
+                });
+            }
+        }
+        Ok(members)
     }
 }

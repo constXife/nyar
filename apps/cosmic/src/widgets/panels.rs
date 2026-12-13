@@ -1,6 +1,7 @@
 use cosmic::Element;
 use cosmic::iced::{Alignment, Background, Border, Color, Length};
 use cosmic::widget;
+use nyar_client::WorkspaceMemberInfo;
 use nyar_core::{CardStatus, ChannelKind};
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
@@ -473,6 +474,9 @@ pub fn view_sidebar<'a>(
     };
 
     for ch in &state.channels {
+        if ch.name.starts_with("dm:") {
+            continue;
+        }
         let prefix = match ch.kind {
             ChannelKind::Text => "#",
             ChannelKind::Forum => "▤",
@@ -566,15 +570,32 @@ pub fn view_sidebar<'a>(
         }
     }
 
-    let dms_col = widget::column::with_children(vec![
-        widget::container(muted_caption("DIRECT MESSAGES"))
-            .padding([0, 4, 4, 4])
-            .into(),
-        member_row("alice", true, None),
-        member_row("bob", true, None),
-        member_row("ops-agent", true, Some("BOT")),
-    ])
-    .spacing(4);
+    let mut dms_col = widget::column::with_capacity(8)
+        .spacing(4)
+        .push(widget::container(muted_caption("DIRECT MESSAGES")).padding([0, 4, 4, 4]));
+    let mut dm_count = 0usize;
+    for ch in &state.channels {
+        if let Some(rest) = ch.name.strip_prefix("dm:") {
+            let peer = rest
+                .split(':')
+                .find(|h| !h.eq_ignore_ascii_case(&state.username))
+                .unwrap_or(rest);
+            let is_active = state.active_channel_id == Some(ch.id) && active_thread_key.is_none();
+            dms_col = dms_col.push(sidebar_item_row(
+                &format!("@  {peer}"),
+                is_active,
+                None,
+                Some(Message::SelectChannel(ch.id)),
+            ));
+            dm_count += 1;
+        }
+    }
+    if dm_count == 0 {
+        dms_col = dms_col
+            .push(member_row("alice", true, None))
+            .push(member_row("bob", true, None))
+            .push(member_row("ops-agent", true, Some("BOT")));
+    }
 
     let mut sidebar_items: Vec<Element<'_, Message>> = vec![
         workspace_header.into(),
@@ -606,11 +627,15 @@ pub fn view_sidebar<'a>(
         .into()
 }
 
-pub fn view_right_panel<'a>(right_view: &'a RightView) -> Option<Element<'a, Message>> {
+pub fn view_right_panel<'a>(
+    right_view: &'a RightView,
+    members: &'a [WorkspaceMemberInfo],
+    invite_handle: &'a str,
+) -> Option<Element<'a, Message>> {
     let content = match right_view {
         RightView::Hidden => return None,
-        RightView::Members => view_members_panel(),
-        RightView::Profile(username) => view_profile_panel(username),
+        RightView::Members => view_members_panel(members, invite_handle),
+        RightView::Profile(username) => view_profile_panel(username, members),
     };
 
     Some(
@@ -651,44 +676,105 @@ fn close_panel_btn<'a>() -> Element<'a, Message> {
     .into()
 }
 
-fn view_members_panel<'a>() -> Element<'a, Message> {
-    widget::column::with_children(vec![
-        widget::row::with_children(vec![
-            widget::text::title4("Members").into(),
-            tone_pill("5", Tone::Muted),
-            widget::space::horizontal().into(),
-            close_panel_btn(),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into(),
-        h_hairline(),
-        colored_caption("ON-CALL — 1", to_color(TOKENS.danger)),
-        member_row("alice", true, Some("@oncall")),
-        widget::space::vertical().height(Length::Fixed(6.0)).into(),
-        colored_caption("ONLINE — 2", to_color(TOKENS.success)),
-        member_row("bob", true, Some("@sre")),
-        member_row("ops-agent", true, Some("BOT")),
-        widget::space::vertical().height(Length::Fixed(6.0)).into(),
-        muted_caption("OFFLINE — 2"),
-        member_row("charlie", false, Some("@infra")),
-        member_row("dave", false, None),
-        widget::space::vertical().into(),
-        muted_caption("Click a member to view profile"),
-    ])
-    .spacing(5)
-    .height(Length::Fill)
-    .into()
+fn view_members_panel<'a>(
+    members: &'a [WorkspaceMemberInfo],
+    invite_handle: &'a str,
+) -> Element<'a, Message> {
+    let count_str = if members.is_empty() {
+        "5".to_string()
+    } else {
+        members.len().to_string()
+    };
+
+    let mut col = widget::column::with_capacity(members.len() + 10)
+        .spacing(5)
+        .height(Length::Fill)
+        .push(
+            widget::row::with_children(vec![
+                widget::text::title4("Members").into(),
+                tone_pill(&count_str, Tone::Muted),
+                widget::space::horizontal().into(),
+                close_panel_btn(),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .push(h_hairline());
+
+    if members.is_empty() {
+        col = col
+            .push(colored_caption("ON-CALL — 1", to_color(TOKENS.danger)))
+            .push(member_row("alice", true, Some("@oncall")))
+            .push(widget::space::vertical().height(Length::Fixed(6.0)))
+            .push(colored_caption("ONLINE — 2", to_color(TOKENS.success)))
+            .push(member_row("bob", true, Some("@sre")))
+            .push(member_row("ops-agent", true, Some("BOT")))
+            .push(widget::space::vertical().height(Length::Fixed(6.0)))
+            .push(muted_caption("OFFLINE — 2"))
+            .push(member_row("charlie", false, Some("@infra")))
+            .push(member_row("dave", false, None));
+    } else {
+        col = col.push(muted_caption(&format!("WORKSPACE — {}", members.len())));
+        for m in members {
+            let role_tag = m.roles.first().map(|r| r.as_str());
+            col = col.push(member_row(&m.handle, true, role_tag));
+        }
+    }
+
+    col = col
+        .push(widget::space::vertical())
+        .push(h_hairline())
+        .push(muted_caption("ADD MEMBER BY HANDLE"))
+        .push(
+            widget::row::with_children(vec![
+                widget::text_input("@handle", invite_handle)
+                    .on_input(Message::InviteHandleChanged)
+                    .on_submit(|_| Message::SubmitAddMember)
+                    .width(Length::Fill)
+                    .into(),
+                nyar_button("Add", BtnKind::Primary, Message::SubmitAddMember),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+
+    col.into()
 }
 
-fn view_profile_panel<'a>(username: &str) -> Element<'a, Message> {
-    let profile = MOCK_MEMBERS
+fn view_profile_panel<'a>(
+    username: &str,
+    members: &'a [WorkspaceMemberInfo],
+) -> Element<'a, Message> {
+    let real_member = members
         .iter()
-        .find(|m| m.username == username)
-        .unwrap_or(&MOCK_MEMBERS[0]);
+        .find(|m| m.handle.eq_ignore_ascii_case(username));
+    let mock = MOCK_MEMBERS.iter().find(|m| m.username == username);
 
-    let initial = profile
-        .username
+    let handle_str = real_member
+        .map(|m| m.handle.clone())
+        .or_else(|| mock.map(|m| m.username.to_string()))
+        .unwrap_or_else(|| username.to_string());
+    let full_name = real_member
+        .map(|m| m.display_name.clone())
+        .or_else(|| mock.map(|m| m.full_name.to_string()))
+        .unwrap_or_else(|| handle_str.clone());
+    let title = mock
+        .map(|m| m.title.to_string())
+        .unwrap_or_else(|| "Workspace member".to_string());
+    let roles: Vec<String> = real_member
+        .map(|m| m.roles.clone())
+        .or_else(|| mock.map(|m| m.roles.iter().map(|r| (*r).to_string()).collect()))
+        .unwrap_or_default();
+    let online = mock.map(|m| m.online).unwrap_or(true);
+    let status_text = mock
+        .map(|m| m.status_text.to_string())
+        .unwrap_or_else(|| "Active".to_string());
+    let timezone = mock
+        .map(|m| m.timezone.to_string())
+        .unwrap_or_else(|| "Local".to_string());
+    let is_bot = mock.map(|m| m.is_bot).unwrap_or(false);
+
+    let initial = handle_str
         .chars()
         .next()
         .unwrap_or('?')
@@ -714,17 +800,16 @@ fn view_profile_panel<'a>(username: &str) -> Element<'a, Message> {
             }
         });
 
-    let dot_color = if profile.online {
+    let dot_color = if online {
         to_color(TOKENS.success)
     } else {
         to_color(TOKENS.text_muted)
     };
 
-    let role_pills: Vec<Element<'a, Message>> = profile
-        .roles
+    let role_pills: Vec<Element<'a, Message>> = roles
         .iter()
         .map(|r| {
-            let tone = if *r == "@oncall" {
+            let tone = if r == "owner" || r == "@oncall" {
                 Tone::Danger
             } else {
                 Tone::Brand
@@ -737,12 +822,12 @@ fn view_profile_panel<'a>(username: &str) -> Element<'a, Message> {
         nyar_button(
             "Message",
             BtnKind::Primary,
-            Message::CardActionClicked(format!("Open DM with @{}", profile.username)),
+            Message::OpenDm(handle_str.clone()),
         ),
         nyar_button(
-            if profile.is_bot { "Scopes" } else { "Call" },
+            if is_bot { "Scopes" } else { "Call" },
             BtnKind::Subtle,
-            Message::CardActionClicked(format!("Call @{}", profile.username)),
+            Message::CardActionClicked(format!("Call @{handle_str}")),
         ),
     ])
     .spacing(8);
@@ -759,8 +844,8 @@ fn view_profile_panel<'a>(username: &str) -> Element<'a, Message> {
         widget::row::with_children(vec![
             big_avatar.into(),
             widget::column::with_children(vec![
-                widget::text::title4(profile.full_name).into(),
-                muted_caption(&format!("@{}", profile.username)),
+                widget::text::title4(full_name).into(),
+                muted_caption(&format!("@{handle_str}")),
             ])
             .spacing(2)
             .into(),
@@ -768,14 +853,14 @@ fn view_profile_panel<'a>(username: &str) -> Element<'a, Message> {
         .spacing(12)
         .align_y(Alignment::Center)
         .into(),
-        widget::text::body(profile.title).into(),
+        widget::text::body(title).into(),
         widget::row::with_children(role_pills).spacing(6).into(),
         h_hairline(),
         widget::column::with_children(vec![
             muted_caption("STATUS"),
             widget::row::with_children(vec![
                 colored_caption("●", dot_color),
-                widget::text::body(profile.status_text).into(),
+                widget::text::body(status_text).into(),
             ])
             .spacing(6)
             .align_y(Alignment::Center)
@@ -785,7 +870,7 @@ fn view_profile_panel<'a>(username: &str) -> Element<'a, Message> {
         .into(),
         widget::column::with_children(vec![
             muted_caption("LOCAL TIME"),
-            widget::text::body(profile.timezone).into(),
+            widget::text::body(timezone).into(),
         ])
         .spacing(4)
         .into(),

@@ -22,7 +22,7 @@ use nyar_core::{
 };
 use nyar_db::{
     AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, InMemoryStore,
-    RbacStore, SearchStore, SessionRecord, SqliteStore, WorkspaceStore,
+    RbacStore, SearchStore, SessionRecord, SqliteStore, WorkspaceMemberInfo, WorkspaceStore,
 };
 use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
@@ -306,6 +306,16 @@ struct UpsertChannelOverrideRequest {
 }
 
 #[derive(Deserialize)]
+struct AddMemberRequest {
+    handle: String,
+}
+
+#[derive(Deserialize)]
+struct OpenDmRequest {
+    target_handle: String,
+}
+
+#[derive(Deserialize)]
 struct OidcStartQuery {
     #[serde(default)]
     desktop_port: Option<u16>,
@@ -355,6 +365,11 @@ pub fn router(services: ServerServices) -> Router {
             "/v1/workspaces/{workspace_id}/roles",
             get(list_roles).post(upsert_role),
         )
+        .route(
+            "/v1/workspaces/{workspace_id}/members",
+            get(list_workspace_members).post(add_workspace_member),
+        )
+        .route("/v1/workspaces/{workspace_id}/dms", post(open_dm_channel))
         .route(
             "/v1/workspaces/{workspace_id}/members/{user_id}/roles/{role_id}",
             post(assign_member_role).delete(revoke_member_role),
@@ -1047,6 +1062,110 @@ async fn list_roles(
         .services
         .rbac
         .list_roles(ws_id)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn list_workspace_members(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<WorkspaceMemberInfo>>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
+    state
+        .services
+        .rbac
+        .list_workspace_members(ws_id)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn add_workspace_member(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+    Json(req): Json<AddMemberRequest>,
+) -> Result<StatusCode, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    state
+        .authorize(&headers, ws_id, Permissions::MANAGE_ROLES, None)
+        .await?;
+    let handle = req.handle.trim().trim_start_matches('@').to_lowercase();
+    let user = state
+        .services
+        .auth_store
+        .get_user_by_handle(&handle)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let (_, member_role) = state
+        .services
+        .rbac
+        .ensure_default_roles(ws_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state
+        .services
+        .rbac
+        .assign_role(ws_id, user.id, member_role.id)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn open_dm_channel(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+    Json(req): Json<OpenDmRequest>,
+) -> Result<Json<Channel>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::SEND_MESSAGES, None)
+        .await?;
+    let my_handle = ctx.actor.display_name().to_lowercase();
+    let target = req
+        .target_handle
+        .trim()
+        .trim_start_matches('@')
+        .to_lowercase();
+    if target.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (a, b) = if my_handle <= target {
+        (my_handle, target)
+    } else {
+        (target, my_handle)
+    };
+    let dm_name = format!("dm:{a}:{b}");
+
+    let existing = state
+        .services
+        .chat
+        .list_channels(ws_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(ch) = existing.into_iter().find(|c| c.name == dm_name) {
+        return Ok(Json(ch));
+    }
+
+    let channel = Channel {
+        id: EntityId::now(),
+        workspace_id: ws_id,
+        name: dm_name,
+        kind: nyar_core::ChannelKind::Text,
+        encrypted: false,
+        created_at: Utc::now(),
+    };
+    state
+        .services
+        .chat
+        .create_channel(channel)
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)

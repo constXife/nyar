@@ -67,6 +67,14 @@ pub struct SessionInfo {
     pub is_current: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMemberInfo {
+    pub user_id: EntityId,
+    pub handle: String,
+    pub display_name: String,
+    pub roles: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum GatewayUpdate {
     Connected {
@@ -266,6 +274,55 @@ impl NyarClient {
         let resp = self
             .auth(self.http.post(format!("{}/v1/workspaces", self.base_url)))
             .json(&req)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn list_members(
+        &self,
+        workspace_id: EntityId,
+    ) -> Result<Vec<WorkspaceMemberInfo>, ClientError> {
+        let resp = self
+            .auth(self.http.get(format!(
+                "{}/v1/workspaces/{workspace_id}/members",
+                self.base_url
+            )))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn add_member_by_handle(
+        &self,
+        workspace_id: EntityId,
+        handle: &str,
+    ) -> Result<(), ClientError> {
+        let _ = self
+            .auth(self.http.post(format!(
+                "{}/v1/workspaces/{workspace_id}/members",
+                self.base_url
+            )))
+            .json(&serde_json::json!({ "handle": handle }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn open_dm(
+        &self,
+        workspace_id: EntityId,
+        target_handle: &str,
+    ) -> Result<Channel, ClientError> {
+        let resp = self
+            .auth(self.http.post(format!(
+                "{}/v1/workspaces/{workspace_id}/dms",
+                self.base_url
+            )))
+            .json(&serde_json::json!({ "target_handle": target_handle }))
             .send()
             .await?
             .error_for_status()?;

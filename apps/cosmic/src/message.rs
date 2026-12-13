@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use cosmic::iced::widget::text_editor;
 use cosmic::iced::window;
-use nyar_client::{AuthProvidersInfo, AuthSessionResponse, GatewayUpdate};
+use nyar_client::{AuthProvidersInfo, AuthSessionResponse, GatewayUpdate, WorkspaceMemberInfo};
 use nyar_core::{Channel, EntityId, LiveCard, Message as ChatMessage, SearchHit, Workspace};
 use nyar_protocol::ReactionSummary;
 
@@ -159,11 +159,19 @@ pub enum Message {
         workspaces: Vec<Workspace>,
         channels: Vec<Channel>,
         cards: Vec<LiveCard>,
+        members: Vec<WorkspaceMemberInfo>,
     },
     WorkspaceLoaded {
         channels: Vec<Channel>,
         cards: Vec<LiveCard>,
+        members: Vec<WorkspaceMemberInfo>,
     },
+    MembersLoaded(Vec<WorkspaceMemberInfo>),
+    InviteHandleChanged(String),
+    SubmitAddMember,
+    MemberAdded(Result<(), String>),
+    OpenDm(String),
+    DmOpened(Result<Channel, String>),
     MessagesLoaded {
         channel_id: EntityId,
         messages: Vec<ChatMessage>,

@@ -22,7 +22,7 @@ use cosmic::iced::{
 use cosmic::widget;
 use cosmic::{Element, executor};
 use futures_util::SinkExt;
-use nyar_client::{GatewayUpdate, NyarClient};
+use nyar_client::{GatewayUpdate, NyarClient, WorkspaceMemberInfo};
 use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
 use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent, SearchHit};
 use nyar_protocol::{
@@ -121,6 +121,8 @@ struct App {
     right_view: RightView,
     workspaces: Vec<WorkspaceProfile>,
     active_workspace_idx: usize,
+    workspace_members: Vec<WorkspaceMemberInfo>,
+    invite_handle_input: String,
     creating_channel: bool,
     new_channel_name: String,
     creating_workspace: bool,
@@ -201,6 +203,8 @@ impl cosmic::Application for App {
                 right_view,
                 workspaces: default_workspaces(),
                 active_workspace_idx: 0,
+                workspace_members: Vec::new(),
+                invite_handle_input: String::new(),
                 creating_channel: false,
                 new_channel_name: String::new(),
                 creating_workspace: false,
@@ -441,8 +445,10 @@ impl cosmic::Application for App {
                 workspaces,
                 channels,
                 cards,
+                members,
             } => {
                 self.last_error = None;
+                self.workspace_members = members;
                 if !workspaces.is_empty() {
                     let handle = self.state.username.clone();
                     self.workspaces = workspaces
@@ -487,8 +493,13 @@ impl cosmic::Application for App {
                     return self.fetch_messages_task(channel_id);
                 }
             }
-            Message::WorkspaceLoaded { channels, cards } => {
+            Message::WorkspaceLoaded {
+                channels,
+                cards,
+                members,
+            } => {
                 self.last_error = None;
+                self.workspace_members = members;
                 self.reactions_by_message.clear();
                 self.center_view = CenterView::Channel;
                 self.state.set_channels(channels);
@@ -496,6 +507,88 @@ impl cosmic::Application for App {
                 if let Some(channel_id) = self.state.active_channel_id {
                     return self.fetch_messages_task(channel_id);
                 }
+            }
+            Message::MembersLoaded(members) => {
+                self.workspace_members = members;
+            }
+            Message::InviteHandleChanged(val) => {
+                self.invite_handle_input = val;
+            }
+            Message::SubmitAddMember => {
+                let handle = self
+                    .invite_handle_input
+                    .trim()
+                    .trim_start_matches('@')
+                    .to_string();
+                let Some(ws_id) = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .and_then(|w| w.id)
+                else {
+                    return Task::none();
+                };
+                if handle.is_empty() {
+                    return Task::none();
+                }
+                self.invite_handle_input.clear();
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .add_member_by_handle(ws_id, &handle)
+                            .await
+                            .map_err(|e| format!("Failed to add @{handle}: {e}"))
+                    },
+                    |res| cosmic::Action::App(Message::MemberAdded(res)),
+                );
+            }
+            Message::MemberAdded(Ok(())) => {
+                self.toast = Some("Member added to workspace.".into());
+                if let Some(ws_id) = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .and_then(|w| w.id)
+                {
+                    let client = self.client.clone();
+                    return Task::perform(
+                        async move { client.list_members(ws_id).await.unwrap_or_default() },
+                        |m| cosmic::Action::App(Message::MembersLoaded(m)),
+                    );
+                }
+            }
+            Message::MemberAdded(Err(err)) => {
+                self.last_error = Some(err);
+            }
+            Message::OpenDm(target_handle) => {
+                let Some(ws_id) = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .and_then(|w| w.id)
+                else {
+                    return Task::none();
+                };
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .open_dm(ws_id, &target_handle)
+                            .await
+                            .map_err(|e| format!("Failed to open DM: {e}"))
+                    },
+                    |res| cosmic::Action::App(Message::DmOpened(res)),
+                );
+            }
+            Message::DmOpened(Ok(ch)) => {
+                let ch_id = ch.id;
+                if !self.state.channels.iter().any(|c| c.id == ch_id) {
+                    self.state.channels.push(ch);
+                }
+                self.state.select_channel(ch_id);
+                self.center_view = CenterView::Channel;
+                return self.fetch_messages_task(ch_id);
+            }
+            Message::DmOpened(Err(err)) => {
+                self.last_error = Some(err);
             }
             Message::MessagesLoaded {
                 channel_id,
@@ -1241,7 +1334,11 @@ impl cosmic::Application for App {
         let center = self.view_center();
 
         let mut panes = vec![rail, v_hairline(), sidebar, resize_handle, center];
-        if let Some(right) = view_right_panel(&self.right_view) {
+        if let Some(right) = view_right_panel(
+            &self.right_view,
+            &self.workspace_members,
+            &self.invite_handle_input,
+        ) {
             panes.push(v_hairline());
             panes.push(right);
         }
@@ -1843,14 +1940,18 @@ fn bootstrap_task(client: NyarClient) -> Task<Message> {
                 .list_cards(ws.id)
                 .await
                 .map_err(|e| BootstrapErr::Other(e.to_string()))?;
-            Ok::<_, BootstrapErr>((workspaces, channels, cards))
+            let members = client.list_members(ws.id).await.unwrap_or_default();
+            Ok::<_, BootstrapErr>((workspaces, channels, cards, members))
         },
         |res| match res {
-            Ok((workspaces, channels, cards)) => cosmic::Action::App(Message::Bootstrapped {
-                workspaces,
-                channels,
-                cards,
-            }),
+            Ok((workspaces, channels, cards, members)) => {
+                cosmic::Action::App(Message::Bootstrapped {
+                    workspaces,
+                    channels,
+                    cards,
+                    members,
+                })
+            }
             Err(BootstrapErr::Unauthorized) => cosmic::Action::App(Message::AuthRequired),
             Err(BootstrapErr::Other(err)) => cosmic::Action::App(Message::Error(err)),
         },
@@ -1868,12 +1969,15 @@ fn load_workspace_task(client: NyarClient, workspace_id: EntityId) -> Task<Messa
                 .list_cards(workspace_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok::<_, String>((channels, cards))
+            let members = client.list_members(workspace_id).await.unwrap_or_default();
+            Ok::<_, String>((channels, cards, members))
         },
         |res| match res {
-            Ok((channels, cards)) => {
-                cosmic::Action::App(Message::WorkspaceLoaded { channels, cards })
-            }
+            Ok((channels, cards, members)) => cosmic::Action::App(Message::WorkspaceLoaded {
+                channels,
+                cards,
+                members,
+            }),
             Err(err) => cosmic::Action::App(Message::Error(err)),
         },
     )

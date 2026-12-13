@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 
 use crate::traits::{
     AppTokenRecord, AuthStore, CardStore, ChatStore, DbError, EventLogStore, RbacStore,
-    ReactionRecord, SearchStore, SessionRecord, WorkspaceStore,
+    ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
 };
 
 type MessageMap = HashMap<(EntityId, EntityId), Vec<Message>>;
@@ -783,6 +783,14 @@ impl AuthStore for InMemoryStore {
         Ok(guard.get(&user_id).map(|(u, _)| u.clone()))
     }
 
+    async fn get_user_by_handle(&self, handle: &str) -> Result<Option<User>, DbError> {
+        let guard = self.users.read().await;
+        Ok(guard
+            .values()
+            .find(|(u, _)| u.handle == handle)
+            .map(|(u, _)| u.clone()))
+    }
+
     async fn count_users(&self) -> Result<u64, DbError> {
         Ok(self.users.read().await.len() as u64)
     }
@@ -1033,5 +1041,43 @@ impl RbacStore for InMemoryStore {
             })
             .await?;
         Ok((owner, member))
+    }
+
+    async fn list_workspace_members(
+        &self,
+        workspace_id: EntityId,
+    ) -> Result<Vec<WorkspaceMemberInfo>, DbError> {
+        let members = self.members.read().await;
+        let users = self.users.read().await;
+        let member_roles = self.member_roles.read().await;
+        let roles = self.roles.read().await;
+
+        let mut out = Vec::new();
+        for &(ws_id, user_id) in members.iter() {
+            if ws_id != workspace_id {
+                continue;
+            }
+            let Some((user, _)) = users.get(&user_id) else {
+                continue;
+            };
+            let role_ids = member_roles
+                .get(&(workspace_id, user_id))
+                .cloned()
+                .unwrap_or_default();
+            let mut role_names: Vec<String> = roles
+                .values()
+                .filter(|r| r.workspace_id == workspace_id && role_ids.contains(&r.id))
+                .map(|r| r.name.clone())
+                .collect();
+            role_names.sort();
+            out.push(WorkspaceMemberInfo {
+                user_id: user.id,
+                handle: user.handle.clone(),
+                display_name: user.display_name.clone(),
+                roles: role_names,
+            });
+        }
+        out.sort_by(|a, b| a.handle.cmp(&b.handle));
+        Ok(out)
     }
 }

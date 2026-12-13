@@ -1337,6 +1337,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "nyar-core",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror",

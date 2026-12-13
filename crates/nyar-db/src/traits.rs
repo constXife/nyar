@@ -202,6 +202,8 @@ pub trait AuthStore: Send + Sync {
 
     async fn get_user_by_id(&self, user_id: EntityId) -> Result<Option<User>, DbError>;
 
+    async fn get_user_by_handle(&self, handle: &str) -> Result<Option<User>, DbError>;
+
     async fn count_users(&self) -> Result<u64, DbError>;
 
     async fn create_session(&self, session: SessionRecord) -> Result<(), DbError>;
@@ -245,6 +247,15 @@ pub trait AuthStore: Send + Sync {
     ) -> Result<(), DbError>;
 }
 
+/// Workspace member summary with resolved role names.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceMemberInfo {
+    pub user_id: EntityId,
+    pub handle: String,
+    pub display_name: String,
+    pub roles: Vec<String>,
+}
+
 #[async_trait]
 pub trait RbacStore: Send + Sync {
     async fn upsert_role(&self, role: Role) -> Result<Role, DbError>;
@@ -286,4 +297,9 @@ pub trait RbacStore: Send + Sync {
     /// Ensures default `owner` (`Permissions::ADMIN`) and `member` (`Permissions::DEFAULT_MEMBER`)
     /// roles exist for a workspace, returning `(owner_role, member_role)`.
     async fn ensure_default_roles(&self, workspace_id: EntityId) -> Result<(Role, Role), DbError>;
+
+    async fn list_workspace_members(
+        &self,
+        workspace_id: EntityId,
+    ) -> Result<Vec<WorkspaceMemberInfo>, DbError>;
 }
