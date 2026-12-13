@@ -31,6 +31,7 @@ pub fn view_workspace_rail<'a>(
     active_idx: usize,
     active_tab: RailTab,
     profile_menu_open: bool,
+    connection: &'a ConnectionState,
 ) -> Element<'a, Message> {
     let mut ws_col = widget::column::with_capacity(workspaces.len() + 1)
         .spacing(12)
@@ -148,31 +149,63 @@ pub fn view_workspace_rail<'a>(
         .unwrap_or('?')
         .to_uppercase()
         .to_string();
-    let dot_color = presence_color(active_ws.presence);
+    let dot_color = match connection {
+        ConnectionState::Connected => presence_color(active_ws.presence),
+        ConnectionState::Connecting => to_color(TOKENS.warning),
+        ConnectionState::Disconnected(_) => to_color(TOKENS.danger),
+    };
 
-    let avatar_btn = widget::button::custom(
-        widget::container(widget::text::body(avatar_initial).size(16))
-            .width(Length::Fixed(44.0))
-            .height(Length::Fixed(44.0))
+    let avatar_box = widget::container(widget::text::body(avatar_initial).size(16))
+        .width(Length::Fixed(42.0))
+        .height(Length::Fixed(42.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|theme: &cosmic::Theme| {
+            let (fg, bg, border) = tone_colors(theme, Tone::Brand);
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Some(fg),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 12.0.into(),
+                },
+                ..Default::default()
+            }
+        });
+
+    let status_dot = widget::container(widget::space::horizontal().width(Length::Fixed(0.0)))
+        .width(Length::Fixed(13.0))
+        .height(Length::Fixed(13.0))
+        .style(
+            move |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(dot_color)),
+                border: Border {
+                    color: Color::from(theme.cosmic().bg_color()),
+                    width: 2.5,
+                    radius: 7.0.into(),
+                },
+                ..Default::default()
+            },
+        );
+
+    let avatar_stack = cosmic::iced::widget::stack![
+        widget::container(avatar_box)
+            .width(Length::Fixed(46.0))
+            .height(Length::Fixed(46.0))
             .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(move |theme: &cosmic::Theme| {
-                let (fg, bg, _) = tone_colors(theme, Tone::Brand);
-                cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(bg)),
-                    text_color: Some(fg),
-                    border: Border {
-                        color: dot_color,
-                        width: 2.0,
-                        radius: 12.0.into(),
-                    },
-                    ..Default::default()
-                }
-            }),
-    )
-    .padding(0)
-    .class(flat_hover_button_class(12.0))
-    .on_press(Message::ToggleSelfProfileMenu);
+            .align_y(Alignment::Center),
+        widget::container(status_dot)
+            .width(Length::Fixed(46.0))
+            .height(Length::Fixed(46.0))
+            .align_x(Alignment::End)
+            .align_y(Alignment::End),
+    ];
+
+    let avatar_btn = widget::button::custom(avatar_stack)
+        .padding(0)
+        .class(flat_hover_button_class(12.0))
+        .on_press(Message::ToggleSelfProfileMenu);
 
     let avatar_with_popup = anchored_popup(
         avatar_btn,
@@ -368,29 +401,38 @@ pub fn view_sidebar<'a>(
     new_workspace_name: &'a str,
     is_live_server: bool,
 ) -> Element<'a, Message> {
-    let (dot_color, conn_label) = match &state.connection {
-        ConnectionState::Connected => (
-            presence_color(workspace.presence),
-            format!("{} · @{}", workspace.presence.label(), workspace.handle),
-        ),
-        ConnectionState::Connecting => (to_color(TOKENS.warning), "Connecting…".into()),
-        ConnectionState::Disconnected(_) => (to_color(TOKENS.danger), "Reconnecting…".into()),
-    };
-
-    let workspace_header = widget::column::with_children(vec![
+    let mut ws_header_items: Vec<Element<'_, Message>> = vec![
         widget::row::with_children(vec![widget::text::title4(workspace.name.as_str()).into()])
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
-        widget::row::with_children(vec![
-            colored_caption("●", dot_color),
-            muted_caption(&conn_label),
-        ])
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into(),
-    ])
-    .spacing(4);
+    ];
+    match &state.connection {
+        ConnectionState::Connected => {}
+        ConnectionState::Connecting => {
+            ws_header_items.push(
+                widget::row::with_children(vec![
+                    colored_caption("●", to_color(TOKENS.warning)),
+                    muted_caption("Connecting…"),
+                ])
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+        ConnectionState::Disconnected(_) => {
+            ws_header_items.push(
+                widget::row::with_children(vec![
+                    colored_caption("●", to_color(TOKENS.danger)),
+                    muted_caption("Reconnecting…"),
+                ])
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+    }
+    let workspace_header = widget::column::with_children(ws_header_items).spacing(4);
 
     let quick_jump = widget::button::custom(
         widget::container(

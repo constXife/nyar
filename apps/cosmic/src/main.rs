@@ -1385,6 +1385,7 @@ impl cosmic::Application for App {
             self.active_workspace_idx,
             self.active_rail_tab,
             self.self_profile_menu_open,
+            &self.state.connection,
         );
         let sidebar = view_sidebar(
             &self.state,
