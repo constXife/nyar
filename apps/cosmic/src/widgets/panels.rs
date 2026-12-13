@@ -924,12 +924,26 @@ fn view_profile_panel<'a>(
     )])
     .spacing(8);
 
+    let back_members_btn = widget::button::custom(
+        widget::container(widget::text::body("← Members").size(14))
+            .padding([6, 8])
+            .style(
+                |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                    text_color: Some(alpha(Color::from(theme.cosmic().on_bg_color()), 0.78)),
+                    ..Default::default()
+                },
+            ),
+    )
+    .padding(0)
+    .class(flat_hover_button_class(TOKENS.radius_sm))
+    .on_press(Message::BackToMembers);
+
     let mut col = widget::column::with_capacity(8)
         .spacing(10)
         .height(Length::Fill)
         .push(
             widget::row::with_children(vec![
-                nyar_button("← Members", BtnKind::Subtle, Message::BackToMembers),
+                back_members_btn.into(),
                 widget::space::horizontal().into(),
                 close_panel_btn(),
             ])
@@ -967,11 +981,40 @@ fn sidebar_item_row<'a>(
     trailing: Option<Element<'a, Message>>,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
-    let mut row = widget::row::with_capacity(3)
+    let mut row = widget::row::with_capacity(4)
+        .spacing(8)
         .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .push(widget::text::body(label.to_string()).size(15))
-        .push(widget::space::horizontal());
+        .width(Length::Fill);
+
+    if active {
+        row = row.push(
+            widget::container(widget::space::vertical())
+                .width(Length::Fixed(3.0))
+                .height(Length::Fixed(18.0))
+                .style(|theme: &cosmic::Theme| {
+                    let tokens = crate::widgets::nyar_tokens(theme);
+                    cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(to_color(tokens.brand_active))),
+                        border: Border {
+                            radius: 2.0.into(),
+                            ..Border::default()
+                        },
+                        ..Default::default()
+                    }
+                }),
+        );
+    }
+
+    let text_el: Element<'a, Message> = if active {
+        widget::text::body(label.to_string())
+            .size(15)
+            .font(cosmic::font::semibold())
+            .into()
+    } else {
+        widget::text::body(label.to_string()).size(15).into()
+    };
+
+    row = row.push(text_el).push(widget::space::horizontal());
 
     if let Some(badge) = trailing {
         row = row.push(badge);
@@ -979,16 +1022,17 @@ fn sidebar_item_row<'a>(
 
     let content = widget::container(row)
         .width(Length::Fill)
-        .padding([7, 12])
+        .padding(if active { [7, 12, 7, 6] } else { [7, 12, 7, 12] })
         .style(move |theme: &cosmic::Theme| {
             let ct = theme.cosmic();
+            let tokens = crate::widgets::nyar_tokens(theme);
             let bg = if active {
-                alpha(Color::from(ct.accent_color()), 0.16)
+                to_color(tokens.bg_active)
             } else {
                 Color::TRANSPARENT
             };
             let text_color = if active {
-                Color::from(ct.on_bg_color())
+                to_color(tokens.brand_text)
             } else {
                 alpha(Color::from(ct.on_bg_color()), 0.78)
             };
@@ -1022,13 +1066,43 @@ fn sidebar_subroom_row<'a>(
     trailing: Option<Element<'a, Message>>,
     on_press: Message,
 ) -> Element<'a, Message> {
-    let mut row = widget::row::with_capacity(5)
+    let mut row = widget::row::with_capacity(6)
         .spacing(6)
         .align_y(Alignment::Center)
-        .width(Length::Fill)
+        .width(Length::Fill);
+
+    if active {
+        row = row.push(
+            widget::container(widget::space::vertical())
+                .width(Length::Fixed(3.0))
+                .height(Length::Fixed(16.0))
+                .style(|theme: &cosmic::Theme| {
+                    let tokens = crate::widgets::nyar_tokens(theme);
+                    cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(to_color(tokens.brand_active))),
+                        border: Border {
+                            radius: 2.0.into(),
+                            ..Border::default()
+                        },
+                        ..Default::default()
+                    }
+                }),
+        );
+    }
+
+    let label_el: Element<'a, Message> = if active {
+        widget::text::body(label.to_string())
+            .size(14)
+            .font(cosmic::font::semibold())
+            .into()
+    } else {
+        widget::text::body(label.to_string()).size(14).into()
+    };
+
+    row = row
         .push(muted_caption("↳"))
         .push(tone_caption(glyph, glyph_tone))
-        .push(widget::text::body(label.to_string()).size(14))
+        .push(label_el)
         .push(widget::space::horizontal());
 
     if let Some(badge) = trailing {
@@ -1037,16 +1111,17 @@ fn sidebar_subroom_row<'a>(
 
     let content = widget::container(row)
         .width(Length::Fill)
-        .padding([5, 10, 5, 22])
+        .padding(if active { [5, 10, 5, 13] } else { [5, 10, 5, 22] })
         .style(move |theme: &cosmic::Theme| {
             let ct = theme.cosmic();
+            let tokens = crate::widgets::nyar_tokens(theme);
             let bg = if active {
-                alpha(Color::from(ct.accent_color()), 0.16)
+                to_color(tokens.bg_active)
             } else {
                 Color::TRANSPARENT
             };
             let text_color = if active {
-                Color::from(ct.on_bg_color())
+                to_color(tokens.brand_text)
             } else {
                 alpha(Color::from(ct.on_bg_color()), 0.72)
             };

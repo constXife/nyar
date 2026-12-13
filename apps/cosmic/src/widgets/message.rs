@@ -51,37 +51,67 @@ pub fn view_message_row<'a>(
         .as_plaintext()
         .unwrap_or("[encrypted message]")
         .to_string();
-    let initial = author_label
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
+    let initials: String = author_label
+        .split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    let initial = if initials.is_empty() {
+        "?".to_string()
+    } else {
+        initials
+    };
+
+    let avatar_tone = match author_handle
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
+        % 4
+    {
+        0 => Tone::Success,
+        1 => Tone::Warning,
+        2 => Tone::Brand,
+        _ => Tone::Danger,
+    };
 
     let avatar_box = render_avatar(
-        32.0,
-        TOKENS.radius_md,
+        34.0,
+        TOKENS.radius_lg,
         initial,
-        14.0,
+        13.0,
         avatar_handle,
-        Tone::Brand,
+        avatar_tone,
     );
     let avatar = widget::button::custom(avatar_box)
         .padding(0)
-        .class(flat_hover_button_class(TOKENS.radius_md))
+        .class(flat_hover_button_class(TOKENS.radius_lg))
         .on_press(Message::OpenProfile(author_handle.clone()));
 
     let msg_id = msg.id;
 
+    let author_btn = widget::button::custom(
+        widget::container(
+            widget::text::body(author_label)
+                .size(14)
+                .font(cosmic::font::semibold()),
+        )
+        .style(
+            |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                text_color: Some(Color::from(theme.cosmic().on_bg_color())),
+                ..Default::default()
+            },
+        ),
+    )
+    .padding(0)
+    .class(flat_hover_button_class(4.0))
+    .on_press(Message::OpenProfile(author_handle));
+
     let mut header_row = widget::row::with_children(vec![
-        widget::button::link(author_label)
-            .padding(0)
-            .on_press(Message::OpenProfile(author_handle))
-            .into(),
+        author_btn.into(),
         muted_caption(&msg.created_at.format("%H:%M").to_string()),
         widget::space::horizontal().into(),
     ])
-    .spacing(6)
+    .spacing(8)
     .align_y(Alignment::Center);
 
     if is_hovered || is_menu_open {

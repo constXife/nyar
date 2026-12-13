@@ -47,7 +47,7 @@ pub struct ToneColors {
     pub border: Rgba,
 }
 
-/// Unified nyar design tokens (Linear / Zed inspired), consumed by all native apps.
+/// Unified nyar design tokens (aligned with the nyar Brand Guide), consumed by all native apps.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeTokens {
     // Layered surfaces
@@ -67,8 +67,12 @@ pub struct ThemeTokens {
     pub text_secondary: Rgba,
     pub text_muted: Rgba,
 
-    // Semantic accents
+    // Semantic & brand accents
     pub brand: Rgba,
+    pub brand_primary: Rgba,
+    pub brand_active: Rgba,
+    pub brand_text: Rgba,
+    pub live: Rgba,
     pub danger: Rgba,
     pub warning: Rgba,
     pub success: Rgba,
@@ -80,27 +84,65 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
+    pub const fn for_dark(is_dark: bool) -> Self {
+        if is_dark { Self::dark() } else { Self::light() }
+    }
+
     pub const fn dark() -> Self {
-        let brand = Rgba::hex(0x7C6AF7);
         Self {
-            bg_canvas: Rgba::hex(0x0E1015),
-            bg_sidebar: Rgba::hex(0x11141B),
-            bg_surface: Rgba::hex(0x151821),
-            bg_elevated: Rgba::hex(0x1B1F2A),
-            bg_subtle: Rgba::rgba(1.0, 1.0, 1.0, 0.045),
-            bg_active: brand.with_alpha(0.18),
+            bg_canvas: Rgba::hex(0x181D27),
+            bg_sidebar: Rgba::hex(0x131720),
+            bg_surface: Rgba::hex(0x1E2532),
+            bg_elevated: Rgba::hex(0x232B3A),
+            bg_subtle: Rgba::rgba(1.0, 1.0, 1.0, 0.05),
+            bg_active: Rgba::hex(0x8074FF).with_alpha(0.15),
 
-            border_subtle: Rgba::rgba(1.0, 1.0, 1.0, 0.07),
-            border_strong: Rgba::rgba(1.0, 1.0, 1.0, 0.14),
+            border_subtle: Rgba::rgba(1.0, 1.0, 1.0, 0.09),
+            border_strong: Rgba::rgba(1.0, 1.0, 1.0, 0.16),
 
-            text_primary: Rgba::hex(0xECEEF4),
-            text_secondary: Rgba::hex(0x9BA3B4),
-            text_muted: Rgba::hex(0x6B7285),
+            text_primary: Rgba::hex(0xF0F2FA),
+            text_secondary: Rgba::hex(0xB6BECE),
+            text_muted: Rgba::hex(0x96A3B8),
 
-            brand,
-            danger: Rgba::hex(0xF25C5C),
-            warning: Rgba::hex(0xF0B43C),
-            success: Rgba::hex(0x3DD68C),
+            brand: Rgba::hex(0x7C6AF7),
+            brand_primary: Rgba::hex(0x705BDC),
+            brand_active: Rgba::hex(0x9588FF),
+            brand_text: Rgba::hex(0xB6ACFF),
+            live: Rgba::hex(0x5CE1CB),
+            danger: Rgba::hex(0xFF8B99),
+            warning: Rgba::hex(0xEDBC73),
+            success: Rgba::hex(0x5CE1CB),
+
+            radius_sm: 6.0,
+            radius_md: 8.0,
+            radius_lg: 10.0,
+        }
+    }
+
+    pub const fn light() -> Self {
+        Self {
+            bg_canvas: Rgba::hex(0xFFFFFF),
+            bg_sidebar: Rgba::hex(0xF5F6FB),
+            bg_surface: Rgba::hex(0xF6F8FC),
+            bg_elevated: Rgba::hex(0xFFFFFF),
+            bg_subtle: Rgba::hex(0x182451).with_alpha(0.05),
+            bg_active: Rgba::hex(0x7058EA).with_alpha(0.08),
+
+            border_subtle: Rgba::hex(0x182451).with_alpha(0.09),
+            border_strong: Rgba::hex(0x1D2646).with_alpha(0.21),
+
+            text_primary: Rgba::hex(0x1B2034),
+            text_secondary: Rgba::hex(0x454E66),
+            text_muted: Rgba::hex(0x5B6882),
+
+            brand: Rgba::hex(0x7C6AF7),
+            brand_primary: Rgba::hex(0x705BDC),
+            brand_active: Rgba::hex(0x725AE1),
+            brand_text: Rgba::hex(0x5845C5),
+            live: Rgba::hex(0x097667),
+            danger: Rgba::hex(0xB12A43),
+            warning: Rgba::hex(0x925000),
+            success: Rgba::hex(0x097667),
 
             radius_sm: 6.0,
             radius_md: 8.0,
@@ -111,14 +153,14 @@ impl ThemeTokens {
     pub const fn tone(&self, tone: Tone) -> ToneColors {
         match tone {
             Tone::Brand => ToneColors {
-                fg: self.brand,
-                bg: self.brand.with_alpha(0.16),
-                border: self.brand.with_alpha(0.40),
+                fg: self.brand_text,
+                bg: self.bg_active,
+                border: self.brand_active.with_alpha(0.40),
             },
             Tone::Danger => ToneColors {
                 fg: self.danger,
                 bg: self.danger.with_alpha(0.15),
-                border: self.danger.with_alpha(0.45),
+                border: self.danger.with_alpha(0.42),
             },
             Tone::Warning => ToneColors {
                 fg: self.warning,

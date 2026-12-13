@@ -40,8 +40,8 @@ use nyar_ui_core::{
 };
 
 use crate::message::{
-    AuthMode, CenterView, ComposerPopover, CreateChannelFailure, DeleteChannelTarget, Flags,
-    KeyShortcut, LoginStep, MenuAnchor, Message, PendingMessage, PendingSendStatus, RailTab,
+    AuthMode, CenterView, ComposerPopover, CreateChannelFailure, DeleteChannelTarget, DensityMode,
+    Flags, KeyShortcut, LoginStep, MenuAnchor, Message, PendingMessage, PendingSendStatus, RailTab,
     RightView, ThemeMode, WorkspaceProfile, default_workspaces,
 };
 use crate::widgets::composer::{active_mention_query, view_composer};
@@ -61,10 +61,45 @@ use crate::widgets::search::{
     view_header_search_controls, view_palette_modal, view_search_right_panel,
 };
 use crate::widgets::{
-    BtnKind, SVG_SEND, SVG_SIDEBAR, SVG_USERS, TOKENS, alpha, colored_caption, elevated_box,
-    flat_hover_button_class, h_hairline, muted_caption, nyar_button, nyar_icon_button,
-    render_avatar, to_color, tone_caption, tone_pill, v_hairline,
+    BtnKind, SVG_SEND, SVG_SIDEBAR, SVG_USERS, TOKENS, alpha, build_nyar_cosmic_theme,
+    colored_caption, elevated_box, flat_hover_button_class, h_hairline, muted_caption, nyar_button,
+    nyar_icon_button, render_avatar, to_color, tone_caption, tone_pill, v_hairline,
 };
+
+fn resolve_theme(mode: ThemeMode, forced_dark: Option<bool>) -> cosmic::Theme {
+    match mode {
+        ThemeMode::System => cosmic::theme::system_preference(),
+        ThemeMode::Nyar => {
+            let is_dark =
+                forced_dark.unwrap_or_else(|| cosmic::theme::system_preference().cosmic().is_dark);
+            build_nyar_cosmic_theme(is_dark)
+        }
+    }
+}
+
+fn initial_theme_config() -> (ThemeMode, Option<bool>) {
+    match std::env::var("NYAR_THEME")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("light") => (ThemeMode::Nyar, Some(false)),
+        Some("dark") => (ThemeMode::Nyar, Some(true)),
+        Some("system") => (ThemeMode::System, None),
+        _ => (ThemeMode::Nyar, None),
+    }
+}
+
+fn initial_density_mode() -> DensityMode {
+    match std::env::var("NYAR_DENSITY")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("compact") => DensityMode::Compact,
+        _ => DensityMode::Comfortable,
+    }
+}
 
 const WINDOW_SIZE: Size = Size::new(1280.0, 760.0);
 const WINDOW_MIN: Size = Size::new(960.0, 600.0);
@@ -211,6 +246,8 @@ struct App {
     highlighted_message_id: Option<EntityId>,
     message_list_scroll_id: widget::Id,
     theme_mode: ThemeMode,
+    forced_dark: Option<bool>,
+    density_mode: DensityMode,
     active_sessions: Vec<SessionInfo>,
     sessions_loading: bool,
     hovered_message_id: Option<EntityId>,
@@ -299,6 +336,10 @@ impl cosmic::Application for App {
             bootstrap_task(client.clone())
         };
 
+        let (theme_mode, forced_dark) = initial_theme_config();
+        let theme_task = cosmic::command::set_theme(resolve_theme(theme_mode, forced_dark));
+        let initial_task = Task::batch([theme_task, initial_task]);
+
         (
             Self {
                 core,
@@ -355,7 +396,9 @@ impl cosmic::Application for App {
                 initial_open_filter_menu: flags.open_filter_menu,
                 highlighted_message_id: None,
                 message_list_scroll_id: widget::Id::new("channel-message-list"),
-                theme_mode: ThemeMode::System,
+                theme_mode,
+                forced_dark,
+                density_mode: initial_density_mode(),
                 active_sessions: Vec::new(),
                 sessions_loading: false,
                 hovered_message_id: None,
@@ -1549,8 +1592,16 @@ impl cosmic::Application for App {
             Message::SetThemeMode(mode) => {
                 self.theme_mode = mode;
                 self.toast = Some(match mode {
-                    ThemeMode::System => "Theme set to System (OS Native)".into(),
-                    ThemeMode::Nyar => "Theme set to Nyar Brand (#7C6AF7)".into(),
+                    ThemeMode::System => "Theme set to System".into(),
+                    ThemeMode::Nyar => "Theme set to Nyar".into(),
+                });
+                return cosmic::command::set_theme(resolve_theme(mode, self.forced_dark));
+            }
+            Message::SetDensityMode(density) => {
+                self.density_mode = density;
+                self.toast = Some(match density {
+                    DensityMode::Comfortable => "Density set to Comfortable".into(),
+                    DensityMode::Compact => "Density set to Compact".into(),
                 });
             }
             Message::SearchQueryChanged(q) => {
@@ -3642,23 +3693,25 @@ impl App {
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
-            .padding([8, 12])
+            .padding([6, 10])
             .style(move |theme: &cosmic::Theme| {
                 let ct = theme.cosmic();
                 if members_active {
                     let accent = Color::from(ct.accent_color());
                     cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(alpha(accent, 0.16))),
+                        background: Some(Background::Color(alpha(accent, 0.15))),
                         text_color: Some(accent),
                         border: cosmic::iced::Border {
-                            color: alpha(accent, 0.42),
-                            width: 1.0,
                             radius: TOKENS.radius_sm.into(),
+                            ..cosmic::iced::Border::default()
                         },
                         ..Default::default()
                     }
                 } else {
-                    elevated_box(theme, TOKENS.radius_sm)
+                    cosmic::iced::widget::container::Style {
+                        text_color: Some(alpha(Color::from(ct.on_bg_color()), 0.78)),
+                        ..Default::default()
+                    }
                 }
             }),
         )
@@ -3680,22 +3733,21 @@ impl App {
                 cosmic::iced::widget::svg::Style { color: Some(color) }
             })));
         let sidebar_toggle_btn =
-            widget::button::custom(widget::container(sidebar_icon).padding([8, 10]).style(
+            widget::button::custom(widget::container(sidebar_icon).padding([6, 8]).style(
                 move |theme: &cosmic::Theme| {
                     let ct = theme.cosmic();
                     if sidebar_collapsed {
                         let accent = Color::from(ct.accent_color());
                         cosmic::iced::widget::container::Style {
-                            background: Some(Background::Color(alpha(accent, 0.16))),
+                            background: Some(Background::Color(alpha(accent, 0.15))),
                             border: cosmic::iced::Border {
-                                color: alpha(accent, 0.42),
-                                width: 1.0,
                                 radius: TOKENS.radius_sm.into(),
+                                ..cosmic::iced::Border::default()
                             },
                             ..Default::default()
                         }
                     } else {
-                        elevated_box(theme, TOKENS.radius_sm)
+                        cosmic::iced::widget::container::Style::default()
                     }
                 },
             ))
@@ -3718,7 +3770,9 @@ impl App {
         let is_title_truncated = display_title != full_title;
 
         let title_text = widget::container(
-            widget::text::title3(display_title)
+            widget::text::body(display_title)
+                .size(17)
+                .font(cosmic::font::semibold())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None),
         )
         .width(Length::Fill)
@@ -3762,23 +3816,25 @@ impl App {
             let menu_open = self.channel_menu_open;
             let more_trigger = widget::button::custom(
                 widget::container(widget::text::body("⋯").size(16))
-                    .padding([8, 12])
+                    .padding([6, 10])
                     .style(move |theme: &cosmic::Theme| {
                         let ct = theme.cosmic();
                         if menu_open {
                             let accent = Color::from(ct.accent_color());
                             cosmic::iced::widget::container::Style {
-                                background: Some(Background::Color(alpha(accent, 0.16))),
+                                background: Some(Background::Color(alpha(accent, 0.15))),
                                 text_color: Some(accent),
                                 border: cosmic::iced::Border {
-                                    color: alpha(accent, 0.42),
-                                    width: 1.0,
                                     radius: TOKENS.radius_sm.into(),
+                                    ..cosmic::iced::Border::default()
                                 },
                                 ..Default::default()
                             }
                         } else {
-                            elevated_box(theme, TOKENS.radius_sm)
+                            cosmic::iced::widget::container::Style {
+                                text_color: Some(alpha(Color::from(ct.on_bg_color()), 0.78)),
+                                ..Default::default()
+                            }
                         }
                     }),
             )
@@ -3869,9 +3925,13 @@ impl App {
             .iter()
             .filter(|p| Some(p.channel_id) == active_channel_id && p.thread_id.is_none())
             .collect();
+        let msg_spacing = match self.density_mode {
+            DensityMode::Comfortable => 14,
+            DensityMode::Compact => 4,
+        };
         let mut msg_col =
             widget::column::with_capacity(top_level.len() + pending_channel_msgs.len() + 2)
-                .spacing(2)
+                .spacing(msg_spacing)
                 .width(Length::Fill);
 
         if top_level.is_empty() && pending_channel_msgs.is_empty() {
@@ -4167,16 +4227,7 @@ impl App {
                 muted_caption("APPEARANCE"),
                 widget::row::with_children(vec![
                     nyar_button(
-                        "System (OS Native)",
-                        if self.theme_mode == ThemeMode::System {
-                            BtnKind::Primary
-                        } else {
-                            BtnKind::Subtle
-                        },
-                        Message::SetThemeMode(ThemeMode::System),
-                    ),
-                    nyar_button(
-                        "Nyar Brand",
+                        "Nyar",
                         if self.theme_mode == ThemeMode::Nyar {
                             BtnKind::Primary
                         } else {
@@ -4184,12 +4235,44 @@ impl App {
                         },
                         Message::SetThemeMode(ThemeMode::Nyar),
                     ),
+                    nyar_button(
+                        "System",
+                        if self.theme_mode == ThemeMode::System {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Subtle
+                        },
+                        Message::SetThemeMode(ThemeMode::System),
+                    ),
                 ])
                 .spacing(8)
                 .into(),
                 muted_caption(
-                    "System inherits your OS accent and surfaces; Nyar Brand uses Indigo #7C6AF7.",
+                    "Nyar uses the brand dark and light palettes automatically; System follows your OS theme.",
                 ),
+                muted_caption("DENSITY"),
+                widget::row::with_children(vec![
+                    nyar_button(
+                        "Comfortable",
+                        if self.density_mode == DensityMode::Comfortable {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Subtle
+                        },
+                        Message::SetDensityMode(DensityMode::Comfortable),
+                    ),
+                    nyar_button(
+                        "Compact",
+                        if self.density_mode == DensityMode::Compact {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Subtle
+                        },
+                        Message::SetDensityMode(DensityMode::Compact),
+                    ),
+                ])
+                .spacing(8)
+                .into(),
             ])
             .spacing(8),
         )
@@ -4309,25 +4392,44 @@ impl App {
             .map(|c| c.name.as_str())
             .unwrap_or("general");
 
-        let header = widget::row::with_children(vec![
-            nyar_button(
-                &format!("← #{ch_name}"),
-                BtnKind::Subtle,
-                Message::BackToChannel,
-            ),
-            widget::column::with_children(vec![
-                widget::text::title4(title.to_string()).into(),
-                muted_caption(entity_key.unwrap_or("Thread discussion")),
-            ])
-            .spacing(2)
-            .into(),
-            widget::space::horizontal().into(),
-        ])
-        .spacing(10)
-        .align_y(Alignment::Center);
+        let back_btn = widget::button::custom(
+            widget::container(widget::text::body(format!("← #{ch_name}")).size(14))
+                .padding([6, 8])
+                .style(
+                    |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                        text_color: Some(alpha(Color::from(theme.cosmic().on_bg_color()), 0.78)),
+                        ..Default::default()
+                    },
+                ),
+        )
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_sm))
+        .on_press(Message::BackToChannel);
+
+        let mut header_row = widget::row::with_capacity(4)
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .push(back_btn)
+            .push(
+                widget::text::body(title.to_string())
+                    .size(17)
+                    .font(cosmic::font::semibold()),
+            );
+
+        if let Some(sub) = entity_key.filter(|k| *k != title) {
+            header_row = header_row.push(muted_caption(sub));
+        } else if entity_key.is_none() {
+            header_row = header_row.push(muted_caption("Thread"));
+        }
+        header_row = header_row.push(widget::space::horizontal());
+
+        let header = widget::container(header_row)
+            .width(Length::Fill)
+            .height(Length::Fixed(42.0))
+            .align_y(Alignment::Center);
 
         let mut col = widget::column::with_capacity(6)
-            .spacing(12)
+            .spacing(16)
             .push(header)
             .push(h_hairline());
 

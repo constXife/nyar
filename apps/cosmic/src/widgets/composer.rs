@@ -148,7 +148,7 @@ pub fn view_composer<'a>(
     let card = widget::container(box_col)
         .width(Length::Fill)
         .padding([10, 14])
-        .style(|theme: &cosmic::Theme| elevated_box(theme, 12.0));
+        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md));
 
     // Anchor `/` slash commands and live-filtered `@` mention popovers above the composer card.
     let trigger_popup = if draft_text.starts_with('/') {

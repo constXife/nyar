@@ -326,14 +326,10 @@ pub fn view_header_search_controls<'a>(
             }
         })));
 
-    let quick_btn = widget::button::custom(
-        widget::container(quick_icon)
-            .padding([8, 10])
-            .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
-    )
-    .padding(0)
-    .class(flat_hover_button_class(TOKENS.radius_sm))
-    .on_press(Message::OpenPalette(String::new()));
+    let quick_btn = widget::button::custom(widget::container(quick_icon).padding([6, 8]))
+        .padding(0)
+        .class(flat_hover_button_class(TOKENS.radius_sm))
+        .on_press(Message::OpenPalette(String::new()));
 
     let placeholder = if compact {
         "Search…".to_string()
@@ -382,22 +378,21 @@ pub fn view_header_search_controls<'a>(
         })));
     let submit_btn = widget::button::custom(
         widget::container(filter_trigger_icon)
-            .padding([8, 9])
+            .padding([6, 8])
             .style(move |theme: &cosmic::Theme| {
                 let ct = theme.cosmic();
                 if search_panel_open || filter_menu_open {
                     let accent = Color::from(ct.accent_color());
                     cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(alpha(accent, 0.16))),
+                        background: Some(Background::Color(alpha(accent, 0.15))),
                         border: Border {
-                            color: alpha(accent, 0.42),
-                            width: 1.0,
                             radius: TOKENS.radius_sm.into(),
+                            ..Border::default()
                         },
                         ..Default::default()
                     }
                 } else {
-                    elevated_box(theme, TOKENS.radius_sm)
+                    cosmic::iced::widget::container::Style::default()
                 }
             }),
     )
@@ -613,15 +608,11 @@ pub fn view_search_right_panel<'a>(
             cosmic::iced::widget::svg::Style { color: Some(color) }
         })));
     panel_bar_items.push(
-        widget::button::custom(
-            widget::container(panel_search_icon)
-                .padding([8, 9])
-                .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
-        )
-        .padding(0)
-        .class(flat_hover_button_class(TOKENS.radius_sm))
-        .on_press(Message::SubmitSearch)
-        .into(),
+        widget::button::custom(widget::container(panel_search_icon).padding([6, 8]))
+            .padding(0)
+            .class(flat_hover_button_class(TOKENS.radius_sm))
+            .on_press(Message::SubmitSearch)
+            .into(),
     );
     let panel_bar_row = widget::row::with_children(panel_bar_items)
         .spacing(4)
@@ -994,18 +985,18 @@ pub fn view_search_right_panel<'a>(
         } else {
             for (idx, hit) in search.results.iter().enumerate() {
                 let is_selected = idx == search.selected_idx;
-                list_col = list_col.push(view_search_hit_card(
-                    idx,
-                    hit,
-                    &parsed.terms,
-                    is_selected,
-                ));
+                list_col =
+                    list_col.push(view_search_hit_card(idx, hit, &parsed.terms, is_selected));
             }
             if search.has_more {
                 let more_el: Element<'a, Message> = if search.loading_more {
                     muted_caption("Loading more…")
                 } else {
-                    nyar_button("Load more results", BtnKind::Subtle, Message::SearchLoadMore)
+                    nyar_button(
+                        "Load more results",
+                        BtnKind::Subtle,
+                        Message::SearchLoadMore,
+                    )
                 };
                 list_col = list_col.push(
                     widget::container(more_el)
@@ -1088,9 +1079,8 @@ fn view_search_hit_card<'a>(
         hit.created_at.format("%Y-%m-%d").to_string()
     };
 
-    let mut meta_items: Vec<Element<'a, Message>> = vec![
-        widget::text::body(&hit.author_name).size(13).into(),
-    ];
+    let mut meta_items: Vec<Element<'a, Message>> =
+        vec![widget::text::body(&hit.author_name).size(13).into()];
     if hit.author_is_app {
         meta_items.push(tone_pill("APP", Tone::Brand));
     }
@@ -1116,26 +1106,27 @@ fn view_search_hit_card<'a>(
     }
     for span in spans {
         if span.matched {
-            let mark = widget::container(
-                colored_caption(&span.text, Color::from_rgb(1.0, 0.90, 0.63)),
-            )
+            let mark = widget::container(colored_caption(
+                &span.text,
+                Color::from_rgb(1.0, 0.90, 0.63),
+            ))
             .padding([0, 3])
-            .style(|_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.38, 0.33, 0.18, 0.9))),
-                border: Border {
-                    radius: 3.0.into(),
-                    ..Border::default()
+            .style(
+                |_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.38, 0.33, 0.18, 0.9))),
+                    border: Border {
+                        radius: 3.0.into(),
+                        ..Border::default()
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
-            });
+            );
             snippet_items.push(mark.into());
         } else if !span.text.is_empty() {
             snippet_items.push(widget::text::body(span.text).size(13).into());
         }
     }
-    let snippet_row = widget::row::with_children(snippet_items)
-        .spacing(0)
-        .wrap();
+    let snippet_row = widget::row::with_children(snippet_items).spacing(0).wrap();
 
     let mut card_col = widget::column::with_capacity(3)
         .spacing(5)
@@ -1195,10 +1186,12 @@ pub fn view_palette_modal<'a>(
         widget::container(widget::space::horizontal())
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(alpha(Color::BLACK, 0.52))),
-                ..Default::default()
-            }),
+            .style(
+                |_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(alpha(Color::BLACK, 0.52))),
+                    ..Default::default()
+                },
+            ),
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -1387,27 +1380,25 @@ fn filter_chip_button<'a>(label: &str, active: bool, msg: Message) -> Element<'a
     } else {
         muted_caption(label)
     };
-    widget::button::custom(
-        widget::container(text_el)
-            .padding([5, 9])
-            .style(move |theme: &cosmic::Theme| {
-                let ct = theme.cosmic();
-                if active {
-                    let accent = Color::from(ct.accent_color());
-                    cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(alpha(accent, 0.16))),
-                        border: Border {
-                            color: alpha(accent, 0.45),
-                            width: 1.0,
-                            radius: TOKENS.radius_sm.into(),
-                        },
-                        ..Default::default()
-                    }
-                } else {
-                    elevated_box(theme, TOKENS.radius_sm)
+    widget::button::custom(widget::container(text_el).padding([5, 9]).style(
+        move |theme: &cosmic::Theme| {
+            let ct = theme.cosmic();
+            if active {
+                let accent = Color::from(ct.accent_color());
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(alpha(accent, 0.16))),
+                    border: Border {
+                        color: alpha(accent, 0.45),
+                        width: 1.0,
+                        radius: TOKENS.radius_sm.into(),
+                    },
+                    ..Default::default()
                 }
-            }),
-    )
+            } else {
+                elevated_box(theme, TOKENS.radius_sm)
+            }
+        },
+    ))
     .padding(0)
     .class(flat_hover_button_class(TOKENS.radius_sm))
     .on_press(msg)

@@ -7,7 +7,7 @@ use nyar_ui_core::Tone;
 use crate::message::{AuthMode, LoginStep, Message};
 use crate::widgets::{
     BtnKind, SVG_KEY, TOKENS, alpha, brand_mark, elevated_box, flat_hover_button_class, h_hairline,
-    muted_caption, nyar_button, tone_caption, tone_colors,
+    muted_caption, nyar_button, to_color, tone_caption, tone_colors,
 };
 
 #[derive(Debug, Clone)]
@@ -371,13 +371,13 @@ fn segmented_tab<'a>(label: &str, active: bool, on_press: Message) -> Element<'a
         .padding([6, 10])
         .style(move |theme: &cosmic::Theme| {
             let ct = theme.cosmic();
+            let tokens = crate::widgets::nyar_tokens(theme);
             if active {
-                let accent = Color::from(ct.accent_color());
                 cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(alpha(accent, 0.16))),
-                    text_color: Some(accent),
+                    background: Some(Background::Color(to_color(tokens.bg_active))),
+                    text_color: Some(to_color(tokens.brand_text)),
                     border: cosmic::iced::Border {
-                        color: alpha(accent, 0.40),
+                        color: alpha(to_color(tokens.brand_active), 0.35),
                         width: 1.0,
                         radius: (TOKENS.radius_sm - 2.0).max(4.0).into(),
                     },
@@ -415,7 +415,7 @@ fn full_width_button<'a>(
             .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
                 let ct = theme.cosmic();
                 let color = match kind {
-                    BtnKind::Primary => Color::from(ct.on_accent_color()),
+                    BtnKind::Primary => Color::WHITE,
                     BtnKind::Danger => tone_colors(theme, Tone::Danger).0,
                     BtnKind::Subtle => alpha(Color::from(ct.on_bg_color()), 0.85),
                 };
@@ -435,10 +435,11 @@ fn full_width_button<'a>(
         .padding([10, 14])
         .style(move |theme: &cosmic::Theme| {
             let ct = theme.cosmic();
+            let tokens = crate::widgets::nyar_tokens(theme);
             let (bg, fg, border) = match kind {
                 BtnKind::Primary => {
-                    let accent = Color::from(ct.accent_color());
-                    (accent, Color::from(ct.on_accent_color()), accent)
+                    let fill = to_color(tokens.brand_primary);
+                    (fill, Color::WHITE, fill)
                 }
                 BtnKind::Danger => {
                     let (fg, bg, border) = tone_colors(theme, Tone::Danger);

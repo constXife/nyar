@@ -28,6 +28,9 @@ pub const SVG_KEY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16
 pub const SVG_SIDEBAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg>"#;
 pub const SVG_SEARCH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L14 14"/></svg>"#;
 pub const SVG_COMMAND: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3H9"/></svg>"#;
+pub const SVG_WAVE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 13h5l3-9 4 16 3-10 2 3h3"/></svg>"#;
+pub const SVG_TICK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg>"#;
+pub const SVG_ALERT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 21h20zM12 9v5m0 3v.25"/></svg>"#;
 
 #[derive(Debug, Clone, Copy)]
 pub enum BtnKind {
@@ -40,28 +43,59 @@ pub const fn to_color(c: Rgba) -> Color {
     Color::from_rgba(c.r, c.g, c.b, c.a)
 }
 
+pub fn nyar_tokens(theme: &cosmic::Theme) -> ThemeTokens {
+    ThemeTokens::for_dark(theme.cosmic().is_dark)
+}
+
+pub fn build_nyar_cosmic_theme(is_dark: bool) -> cosmic::Theme {
+    use cosmic::cosmic_theme::ThemeBuilder;
+    use cosmic::cosmic_theme::palette::{Srgb, Srgba};
+
+    let tokens = ThemeTokens::for_dark(is_dark);
+    let to_srgb = |c: Rgba| Srgb::new(c.r, c.g, c.b);
+    let to_srgba = |c: Rgba| Srgba::new(c.r, c.g, c.b, c.a);
+
+    let mut builder = if is_dark {
+        ThemeBuilder::dark()
+    } else {
+        ThemeBuilder::light()
+    };
+    builder.bg_color = Some(to_srgba(tokens.bg_sidebar));
+    builder.primary_container_bg = Some(to_srgba(tokens.bg_canvas));
+    builder.secondary_container_bg = Some(to_srgba(tokens.bg_surface));
+    builder.text_tint = Some(to_srgb(tokens.text_primary));
+    builder.accent = Some(to_srgb(tokens.brand));
+    builder.success = Some(to_srgb(tokens.success));
+    builder.warning = Some(to_srgb(tokens.warning));
+    builder.destructive = Some(to_srgb(tokens.danger));
+
+    let built = builder.build();
+    cosmic::Theme::custom(std::sync::Arc::new(built))
+}
+
 pub fn alpha(c: Color, a: f32) -> Color {
     Color { a, ..c }
 }
 
 pub fn tone_colors(theme: &cosmic::Theme, tone: Tone) -> (Color, Color, Color) {
     let ct = theme.cosmic();
+    let tokens = nyar_tokens(theme);
     match tone {
         Tone::Brand => {
-            let fg = Color::from(ct.accent_color());
-            (fg, alpha(fg, 0.16), alpha(fg, 0.42))
+            let fg = to_color(tokens.brand_text);
+            (fg, to_color(tokens.bg_active), alpha(to_color(tokens.brand_active), 0.40))
         }
         Tone::Danger => {
-            let fg = to_color(TOKENS.danger);
-            (fg, alpha(fg, 0.15), alpha(fg, 0.48))
+            let fg = to_color(tokens.danger);
+            (fg, alpha(fg, 0.15), alpha(fg, 0.42))
         }
         Tone::Warning => {
-            let fg = to_color(TOKENS.warning);
-            (fg, alpha(fg, 0.15), alpha(fg, 0.42))
+            let fg = to_color(tokens.warning);
+            (fg, alpha(fg, 0.15), alpha(fg, 0.40))
         }
         Tone::Success => {
-            let fg = to_color(TOKENS.success);
-            (fg, alpha(fg, 0.15), alpha(fg, 0.42))
+            let fg = to_color(tokens.success);
+            (fg, alpha(fg, 0.15), alpha(fg, 0.40))
         }
         Tone::Muted => {
             let on = Color::from(ct.on_bg_color());
@@ -139,37 +173,45 @@ pub fn render_avatar<'a>(
         })
         .into()
     } else {
-        widget::container(widget::text::body(initial).size(font_size))
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(move |theme: &cosmic::Theme| {
-                let (fg, bg, border) = tone_colors(theme, tone);
-                cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(bg)),
-                    text_color: Some(fg),
-                    border: Border {
-                        color: border,
-                        width: 1.0,
-                        radius: radius.into(),
-                    },
-                    ..Default::default()
-                }
-            })
-            .into()
+        widget::container(
+            widget::text::body(initial)
+                .size(font_size)
+                .font(cosmic::font::semibold()),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |theme: &cosmic::Theme| {
+            let (fg, bg, _) = tone_colors(theme, tone);
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Some(fg),
+                border: Border {
+                    radius: radius.into(),
+                    ..Border::default()
+                },
+                ..Default::default()
+            }
+        })
+        .into()
     }
 }
 
 pub fn nyar_button<'a>(label: &str, kind: BtnKind, on_press: Message) -> Element<'a, Message> {
-    let content = widget::container(widget::text::body(label.to_string()).size(14))
+    let mut text = widget::text::body(label.to_string()).size(14);
+    if matches!(kind, BtnKind::Primary) {
+        text = text.font(cosmic::font::semibold());
+    }
+    let content = widget::container(text)
         .padding([8, 14])
         .style(move |theme: &cosmic::Theme| {
             let ct = theme.cosmic();
+            let tokens = nyar_tokens(theme);
             let (bg, fg, border) = match kind {
                 BtnKind::Primary => {
-                    let accent = Color::from(ct.accent_color());
-                    (accent, Color::from(ct.on_accent_color()), accent)
+                    let fill = to_color(tokens.brand_primary);
+                    (fill, Color::WHITE, fill)
                 }
                 BtnKind::Danger => {
                     let (fg, bg, border) = tone_colors(theme, Tone::Danger);
@@ -206,37 +248,38 @@ pub fn nyar_icon_button<'a>(
     on_press: Message,
 ) -> Element<'a, Message> {
     let icon = widget::icon::icon(widget::icon::from_svg_bytes(svg).symbolic(true))
-        .size(22)
+        .size(18)
         .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(
             move |theme: &cosmic::Theme| {
                 let ct = theme.cosmic();
                 let color = match kind {
-                    BtnKind::Primary => Color::from(ct.on_accent_color()),
+                    BtnKind::Primary => Color::WHITE,
                     BtnKind::Danger => tone_colors(theme, Tone::Danger).0,
-                    BtnKind::Subtle => Color::from(ct.on_secondary_container_color()),
+                    BtnKind::Subtle => alpha(Color::from(ct.on_bg_color()), 0.70),
                 };
                 cosmic::iced::widget::svg::Style { color: Some(color) }
             },
         )));
     let content = widget::container(icon)
-        .padding([9, 11])
+        .padding([8, 9])
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .style(move |theme: &cosmic::Theme| {
             let ct = theme.cosmic();
+            let tokens = nyar_tokens(theme);
             let (bg, fg, border) = match kind {
                 BtnKind::Primary => {
-                    let accent = Color::from(ct.accent_color());
-                    (accent, Color::from(ct.on_accent_color()), accent)
+                    let fill = to_color(tokens.brand_primary);
+                    (fill, Color::WHITE, fill)
                 }
                 BtnKind::Danger => {
                     let (fg, bg, border) = tone_colors(theme, Tone::Danger);
                     (bg, fg, border)
                 }
                 BtnKind::Subtle => (
-                    Color::from(ct.secondary_container_color()),
-                    Color::from(ct.on_secondary_container_color()),
-                    Color::from(ct.bg_divider()),
+                    alpha(Color::from(ct.on_bg_color()), 0.06),
+                    alpha(Color::from(ct.on_bg_color()), 0.70),
+                    Color::TRANSPARENT,
                 ),
             };
             cosmic::iced::widget::container::Style {
@@ -244,8 +287,12 @@ pub fn nyar_icon_button<'a>(
                 text_color: Some(fg),
                 border: Border {
                     color: border,
-                    width: 1.0,
-                    radius: TOKENS.radius_md.into(),
+                    width: if border == Color::TRANSPARENT {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                    radius: TOKENS.radius_sm.into(),
                 },
                 ..Default::default()
             }
@@ -253,41 +300,27 @@ pub fn nyar_icon_button<'a>(
 
     widget::button::custom(content)
         .padding(0)
-        .class(flat_hover_button_class(TOKENS.radius_md))
+        .class(flat_hover_button_class(TOKENS.radius_sm))
         .on_press(on_press)
         .into()
 }
 
 pub fn composer_svg_btn<'a>(svg: &'static [u8], on_press: Message) -> Element<'a, Message> {
     let icon = widget::icon::icon(widget::icon::from_svg_bytes(svg).symbolic(true))
-        .size(22)
+        .size(18)
         .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(
             |theme: &cosmic::Theme| cosmic::iced::widget::svg::Style {
-                color: Some(alpha(Color::from(theme.cosmic().on_bg_color()), 0.78)),
+                color: Some(alpha(Color::from(theme.cosmic().on_bg_color()), 0.72)),
             },
         )));
     let content = widget::container(icon)
-        .padding([9, 11])
+        .padding([7, 8])
         .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|theme: &cosmic::Theme| {
-            let ct = theme.cosmic();
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(alpha(
-                    Color::from(ct.on_bg_color()),
-                    0.05,
-                ))),
-                border: Border {
-                    radius: TOKENS.radius_md.into(),
-                    ..Border::default()
-                },
-                ..Default::default()
-            }
-        });
+        .align_y(Alignment::Center);
 
     widget::button::custom(content)
         .padding(0)
-        .class(flat_hover_button_class(TOKENS.radius_md))
+        .class(flat_hover_button_class(TOKENS.radius_sm))
         .on_press(on_press)
         .into()
 }

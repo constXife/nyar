@@ -146,6 +146,12 @@ pub enum ThemeMode {
     Nyar,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DensityMode {
+    Comfortable,
+    Compact,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CenterView {
     Channel,
@@ -323,6 +329,7 @@ pub enum Message {
     RevokeSession(EntityId),
     RevokeOtherSessions,
     SetThemeMode(ThemeMode),
+    SetDensityMode(DensityMode),
     SearchQueryChanged(String),
     SearchClearQuery,
     SearchClearFilters,
