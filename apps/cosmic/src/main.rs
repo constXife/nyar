@@ -32,12 +32,12 @@ use nyar_protocol::{
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
 use crate::message::{
-    AuthMode, CenterView, ComposerPopover, Flags, MenuAnchor, Message, RailTab, RightView,
-    ThemeMode, WorkspaceProfile, default_workspaces,
+    AuthMode, CenterView, ComposerPopover, Flags, LoginStep, MenuAnchor, Message, RailTab,
+    RightView, ThemeMode, WorkspaceProfile, default_workspaces,
 };
 use crate::widgets::composer::{active_mention_query, view_composer};
 use crate::widgets::live_card::{view_compact_card_chip, view_full_live_card};
-use crate::widgets::login::{LoginFormState, view_login_screen};
+use crate::widgets::login::{LoginFormState, normalize_server_url, view_login_screen};
 use crate::widgets::message::view_message_row;
 use crate::widgets::panels::{view_right_panel, view_sidebar, view_workspace_rail};
 use crate::widgets::resize::{
@@ -59,7 +59,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .min_height(WINDOW_MIN.height),
     );
 
-    let env_server = std::env::var("NYAR_SERVER").ok();
+    let env_server = std::env::var("NYAR_SERVER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let server_explicit = env_server.is_some();
     let env_token = std::env::var("NYAR_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
@@ -74,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let server_url = env_server
         .or_else(|| saved.as_ref().map(|s| s.server_url.clone()))
-        .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+        .unwrap_or_default();
     let username = std::env::var("NYAR_USER")
         .ok()
         .or_else(|| saved.as_ref().map(|s| s.handle.clone()))
@@ -96,6 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings,
         Flags {
             server_url,
+            server_explicit,
             username,
             token,
             force_login,
@@ -169,12 +174,29 @@ impl cosmic::Application for App {
     }
 
     fn init(core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
-        let mut client = NyarClient::new(&flags.server_url);
+        let normalized_url = if flags.server_url.trim().is_empty() {
+            String::new()
+        } else {
+            normalize_server_url(&flags.server_url)
+        };
+        let mut client = NyarClient::new(if normalized_url.is_empty() {
+            "http://127.0.0.1:8080"
+        } else {
+            normalized_url.as_str()
+        });
         if let Some(ref tok) = flags.token {
             client = client.with_token(tok.clone());
         }
-        let state = AppState::new(&flags.server_url, &flags.username);
-        let login_form = LoginFormState::new(flags.server_url.clone(), flags.username.clone());
+        let state = AppState::new(&normalized_url, &flags.username);
+
+        let start_on_login = flags.force_login || (!flags.server_explicit && flags.token.is_none());
+        let initial_step =
+            if normalized_url.is_empty() || (flags.force_login && !flags.server_explicit) {
+                LoginStep::ServerSelect
+            } else {
+                LoginStep::Credentials
+            };
+        let login_form = LoginFormState::new(initial_step, normalized_url, flags.username.clone());
 
         let center_view = match flags.initial_thread_key {
             Some(key) => CenterView::Thread {
@@ -189,8 +211,24 @@ impl cosmic::Application for App {
             None => RightView::Hidden,
         };
 
-        let initial_task = if flags.force_login {
-            fetch_providers_task(client.clone())
+        let mut screenshot_requested = false;
+        let initial_task = if start_on_login {
+            match initial_step {
+                LoginStep::Credentials => fetch_providers_task(client.clone()),
+                LoginStep::ServerSelect => {
+                    if flags.screenshot_path.is_some() {
+                        screenshot_requested = true;
+                        Task::perform(
+                            async {
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                            },
+                            |()| cosmic::Action::App(Message::CaptureScreenshot),
+                        )
+                    } else {
+                        Task::none()
+                    }
+                }
+            }
         } else {
             bootstrap_task(client.clone())
         };
@@ -200,7 +238,7 @@ impl cosmic::Application for App {
                 core,
                 client,
                 gateway_gen: 0,
-                show_login: flags.force_login,
+                show_login: start_on_login,
                 login_form,
                 local_cache: None,
                 state,
@@ -236,7 +274,7 @@ impl cosmic::Application for App {
                 toast: None,
                 last_error: None,
                 screenshot_path: flags.screenshot_path,
-                screenshot_requested: false,
+                screenshot_requested,
             },
             initial_task,
         )
@@ -248,12 +286,39 @@ impl cosmic::Application for App {
                 session::clear_session();
                 self.gateway_gen = self.gateway_gen.wrapping_add(1);
                 self.show_login = true;
+                self.login_form.step = LoginStep::Credentials;
                 self.login_form.submitting = false;
                 self.login_form.oidc_pending_url = None;
+                self.login_form.error = None;
                 return fetch_providers_task(self.client.clone());
             }
-            Message::AuthProvidersLoaded(info) => {
+            Message::AuthConnectServer => {
+                if self.login_form.submitting {
+                    return Task::none();
+                }
+                let normalized = normalize_server_url(&self.login_form.server_url);
+                if normalized.is_empty() {
+                    self.login_form.error = Some("Enter a server address.".into());
+                    return Task::none();
+                }
+                self.login_form.server_url = normalized.clone();
+                self.login_form.submitting = true;
+                self.login_form.error = None;
+                self.login_form.providers = None;
+                self.client = NyarClient::new(&normalized);
+                return fetch_providers_task(self.client.clone());
+            }
+            Message::AuthChangeServer => {
+                self.login_form.step = LoginStep::ServerSelect;
+                self.login_form.submitting = false;
+                self.login_form.oidc_pending_url = None;
+                self.login_form.error = None;
+            }
+            Message::AuthProvidersLoaded(Ok(info)) => {
+                self.login_form.submitting = false;
+                self.login_form.error = None;
                 self.login_form.providers = Some(info);
+                self.login_form.step = LoginStep::Credentials;
                 if self.show_login && self.screenshot_path.is_some() && !self.screenshot_requested {
                     self.screenshot_requested = true;
                     return Task::perform(
@@ -263,6 +328,10 @@ impl cosmic::Application for App {
                         |()| cosmic::Action::App(Message::CaptureScreenshot),
                     );
                 }
+            }
+            Message::AuthProvidersLoaded(Err(err)) => {
+                self.login_form.submitting = false;
+                self.login_form.error = Some(format!("Cannot reach server: {err}"));
             }
             Message::AuthModeChanged(mode) => {
                 self.login_form.mode = mode;
@@ -431,6 +500,8 @@ impl cosmic::Application for App {
                 self.self_profile_menu_open = false;
                 self.client = NyarClient::new(&server_url);
                 self.show_login = true;
+                self.login_form.step = LoginStep::Credentials;
+                self.login_form.server_url = server_url;
                 self.login_form.submitting = false;
                 self.login_form.oidc_pending_url = None;
                 self.login_form.error = None;
@@ -2228,17 +2299,8 @@ fn gateway_task(client: NyarClient, gen_id: u64) -> Task<Message> {
 
 fn fetch_providers_task(client: NyarClient) -> Task<Message> {
     Task::perform(
-        async move { client.auth_providers().await.ok() },
-        |res| match res {
-            Some(info) => cosmic::Action::App(Message::AuthProvidersLoaded(info)),
-            None => cosmic::Action::App(Message::AuthProvidersLoaded(
-                nyar_client::AuthProvidersInfo {
-                    local: true,
-                    registration: "open".to_string(),
-                    oidc_provider_id: None,
-                },
-            )),
-        },
+        async move { client.auth_providers().await.map_err(|e| e.to_string()) },
+        |res| cosmic::Action::App(Message::AuthProvidersLoaded(res)),
     )
 }
 

@@ -11,6 +11,7 @@ use nyar_protocol::ReactionSummary;
 #[derive(Clone, Debug)]
 pub struct Flags {
     pub server_url: String,
+    pub server_explicit: bool,
     pub username: String,
     pub token: Option<String>,
     pub force_login: bool,
@@ -26,6 +27,12 @@ pub struct Flags {
 pub enum AuthMode {
     Login,
     Register,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginStep {
+    ServerSelect,
+    Credentials,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +153,9 @@ pub enum MenuAnchor {
 #[allow(clippy::enum_variant_names)]
 pub enum Message {
     AuthRequired,
-    AuthProvidersLoaded(AuthProvidersInfo),
+    AuthConnectServer,
+    AuthChangeServer,
+    AuthProvidersLoaded(Result<AuthProvidersInfo, String>),
     AuthModeChanged(AuthMode),
     AuthServerUrlChanged(String),
     AuthHandleChanged(String),

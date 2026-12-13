@@ -4,7 +4,7 @@ use cosmic::widget;
 use nyar_client::AuthProvidersInfo;
 use nyar_ui_core::Tone;
 
-use crate::message::{AuthMode, Message};
+use crate::message::{AuthMode, LoginStep, Message};
 use crate::widgets::{
     BtnKind, SVG_KEY, TOKENS, alpha, brand_mark, elevated_box, flat_hover_button_class, h_hairline,
     muted_caption, nyar_button, tone_caption, tone_colors,
@@ -12,6 +12,7 @@ use crate::widgets::{
 
 #[derive(Debug, Clone)]
 pub struct LoginFormState {
+    pub step: LoginStep,
     pub mode: AuthMode,
     pub server_url: String,
     pub handle: String,
@@ -26,8 +27,9 @@ pub struct LoginFormState {
 }
 
 impl LoginFormState {
-    pub fn new(server_url: String, handle: String) -> Self {
+    pub fn new(step: LoginStep, server_url: String, handle: String) -> Self {
         Self {
+            step,
             mode: AuthMode::Login,
             server_url,
             handle,
@@ -43,19 +45,69 @@ impl LoginFormState {
     }
 }
 
-pub fn view_login_screen<'a>(form: &'a LoginFormState) -> Element<'a, Message> {
-    let registration_policy = form
-        .providers
-        .as_ref()
-        .map(|p| p.registration.as_str())
-        .unwrap_or("open");
-    let allow_register = registration_policy != "disabled";
+/// Normalizes a user-typed server address (`nyar.example.com` -> `https://nyar.example.com`,
+/// `127.0.0.1:8080` -> `http://127.0.0.1:8080`).
+pub fn normalize_server_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return trimmed.to_string();
+    }
+    let is_local = trimmed.starts_with("localhost")
+        || trimmed.starts_with("127.0.0.1")
+        || trimmed.starts_with("[::1]");
+    if is_local {
+        format!("http://{trimmed}")
+    } else {
+        format!("https://{trimmed}")
+    }
+}
 
+fn display_host(url: &str) -> &str {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+}
+
+pub fn view_login_screen<'a>(form: &'a LoginFormState) -> Element<'a, Message> {
+    let fields = match form.step {
+        LoginStep::ServerSelect => build_server_select_fields(form),
+        LoginStep::Credentials => build_credentials_fields(form),
+    };
+
+    let card = widget::container(
+        widget::column::with_children(fields)
+            .spacing(12)
+            .width(Length::Fill),
+    )
+    .width(Length::Fixed(400.0))
+    .padding(24)
+    .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md));
+
+    widget::container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|theme: &cosmic::Theme| {
+            let ct = theme.cosmic();
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(Color::from(ct.primary_container_color()))),
+                text_color: Some(alpha(Color::from(ct.on_bg_color()), 0.95)),
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+fn build_server_select_fields<'a>(form: &'a LoginFormState) -> Vec<Element<'a, Message>> {
     let header = widget::row::with_children(vec![
         brand_mark(),
         widget::column::with_children(vec![
-            widget::text::title3("Sign in to nyar").into(),
-            muted_caption("Connect to your workspace server"),
+            widget::text::title3("Connect to nyar").into(),
+            muted_caption("Enter your workspace server address"),
         ])
         .spacing(2)
         .into(),
@@ -63,140 +115,187 @@ pub fn view_login_screen<'a>(form: &'a LoginFormState) -> Element<'a, Message> {
     .spacing(12)
     .align_y(Alignment::Center);
 
-    let mode_tabs: Element<'a, Message> = if allow_register {
-        widget::container(
-            widget::row::with_children(vec![
-                segmented_tab(
-                    "Sign In",
-                    form.mode == AuthMode::Login,
-                    Message::AuthModeChanged(AuthMode::Login),
-                ),
-                segmented_tab(
-                    "Create Account",
-                    form.mode == AuthMode::Register,
-                    Message::AuthModeChanged(AuthMode::Register),
-                ),
-            ])
-            .spacing(4)
-            .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .padding(4)
-        .style(|theme: &cosmic::Theme| {
-            let ct = theme.cosmic();
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(alpha(
-                    Color::from(ct.on_bg_color()),
-                    0.05,
-                ))),
-                border: cosmic::iced::Border {
-                    color: Color::from(ct.bg_divider()),
-                    width: 1.0,
-                    radius: TOKENS.radius_sm.into(),
-                },
-                ..Default::default()
-            }
-        })
-        .into()
-    } else {
-        muted_caption("Local registration is disabled on this server")
-    };
-
     let mut fields: Vec<Element<'a, Message>> = vec![
         header.into(),
         h_hairline(),
-        mode_tabs,
         field_block(
-            "Server URL",
-            widget::text_input("http://127.0.0.1:8080", &form.server_url)
+            "Server address",
+            widget::text_input("nyar.example.com", &form.server_url)
                 .on_input(Message::AuthServerUrlChanged)
-                .on_submit(|_| Message::AuthSubmit)
+                .on_submit(|_| Message::AuthConnectServer)
                 .into(),
         ),
-        field_block(
+    ];
+
+    if let Some(ref err) = form.error {
+        fields.push(error_banner(err));
+    }
+
+    fields.push(full_width_button(
+        if form.submitting {
+            "Connecting..."
+        } else {
+            "Continue"
+        },
+        None,
+        BtnKind::Primary,
+        Message::AuthConnectServer,
+    ));
+
+    fields
+}
+
+fn build_credentials_fields<'a>(form: &'a LoginFormState) -> Vec<Element<'a, Message>> {
+    let local_enabled = form.providers.as_ref().map(|p| p.local).unwrap_or(true);
+    let registration_policy = form
+        .providers
+        .as_ref()
+        .map(|p| p.registration.as_str())
+        .unwrap_or("open");
+    let allow_register = local_enabled && registration_policy != "disabled";
+    let oidc_provider = form
+        .providers
+        .as_ref()
+        .and_then(|p| p.oidc_provider_id.as_deref());
+
+    let host = display_host(&form.server_url);
+
+    let header = widget::row::with_children(vec![
+        brand_mark(),
+        widget::column::with_children(vec![
+            widget::text::title3("Sign in to nyar").into(),
+            muted_caption(host),
+        ])
+        .spacing(2)
+        .into(),
+        widget::space::horizontal().into(),
+        widget::button::link("Change")
+            .padding(0)
+            .on_press(Message::AuthChangeServer)
+            .into(),
+    ])
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let mut fields: Vec<Element<'a, Message>> = vec![header.into(), h_hairline()];
+
+    if local_enabled {
+        if allow_register {
+            let mode_tabs: Element<'a, Message> = widget::container(
+                widget::row::with_children(vec![
+                    segmented_tab(
+                        "Sign In",
+                        form.mode == AuthMode::Login,
+                        Message::AuthModeChanged(AuthMode::Login),
+                    ),
+                    segmented_tab(
+                        "Create Account",
+                        form.mode == AuthMode::Register,
+                        Message::AuthModeChanged(AuthMode::Register),
+                    ),
+                ])
+                .spacing(4)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(4)
+            .style(|theme: &cosmic::Theme| {
+                let ct = theme.cosmic();
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(alpha(
+                        Color::from(ct.on_bg_color()),
+                        0.05,
+                    ))),
+                    border: cosmic::iced::Border {
+                        color: Color::from(ct.bg_divider()),
+                        width: 1.0,
+                        radius: TOKENS.radius_sm.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .into();
+            fields.push(mode_tabs);
+        }
+
+        fields.push(field_block(
             "Handle",
             widget::text_input("alice", &form.handle)
                 .on_input(Message::AuthHandleChanged)
                 .on_submit(|_| Message::AuthSubmit)
                 .into(),
-        ),
-    ];
+        ));
 
-    if form.mode == AuthMode::Register && allow_register {
+        if form.mode == AuthMode::Register && allow_register {
+            fields.push(field_block(
+                "Display Name (optional)",
+                widget::text_input("Alice K.", &form.display_name)
+                    .on_input(Message::AuthDisplayNameChanged)
+                    .on_submit(|_| Message::AuthSubmit)
+                    .into(),
+            ));
+        }
+
         fields.push(field_block(
-            "Display Name (optional)",
-            widget::text_input("Alice K.", &form.display_name)
-                .on_input(Message::AuthDisplayNameChanged)
+            "Password",
+            widget::text_input("At least 10 characters", &form.password)
+                .password()
+                .on_input(Message::AuthPasswordChanged)
                 .on_submit(|_| Message::AuthSubmit)
                 .into(),
         ));
-    }
 
-    fields.push(field_block(
-        "Password",
-        widget::text_input("At least 10 characters", &form.password)
-            .password()
-            .on_input(Message::AuthPasswordChanged)
-            .on_submit(|_| Message::AuthSubmit)
-            .into(),
-    ));
-
-    if form.mode == AuthMode::Register && registration_policy == "invite_only" {
-        fields.push(field_block(
-            "Invite Code",
-            widget::text_input("Enter workspace invite code", &form.invite_code)
-                .on_input(Message::AuthInviteCodeChanged)
-                .on_submit(|_| Message::AuthSubmit)
-                .into(),
-        ));
+        if form.mode == AuthMode::Register && registration_policy == "invite_only" {
+            fields.push(field_block(
+                "Invite Code",
+                widget::text_input("Enter workspace invite code", &form.invite_code)
+                    .on_input(Message::AuthInviteCodeChanged)
+                    .on_submit(|_| Message::AuthSubmit)
+                    .into(),
+            ));
+        }
     }
 
     if let Some(ref err) = form.error {
-        fields.push(
-            widget::container(tone_caption(err, Tone::Danger))
-                .width(Length::Fill)
-                .padding([8, 10])
-                .style(|theme: &cosmic::Theme| {
-                    let (_, bg, border) = crate::widgets::tone_colors(theme, Tone::Danger);
-                    cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(bg)),
-                        border: cosmic::iced::Border {
-                            color: border,
-                            width: 1.0,
-                            radius: TOKENS.radius_sm.into(),
-                        },
-                        ..Default::default()
-                    }
-                })
-                .into(),
-        );
+        fields.push(error_banner(err));
     }
 
-    let submit_label = if form.submitting {
-        "Connecting..."
-    } else if form.mode == AuthMode::Register {
-        "Create Account"
-    } else {
-        "Sign In"
-    };
-    fields.push(full_width_button(
-        submit_label,
-        None,
-        BtnKind::Primary,
-        Message::AuthSubmit,
-    ));
+    if local_enabled {
+        let submit_label = if form.submitting {
+            "Connecting..."
+        } else if form.mode == AuthMode::Register {
+            "Create Account"
+        } else {
+            "Sign In"
+        };
+        fields.push(full_width_button(
+            submit_label,
+            None,
+            BtnKind::Primary,
+            Message::AuthSubmit,
+        ));
+    }
 
-    if let Some(provider_id) = form
-        .providers
-        .as_ref()
-        .and_then(|p| p.oidc_provider_id.as_deref())
-    {
-        let label = format!("Continue with {}", capitalize_provider(provider_id));
-        fields.push(h_hairline());
+    if let Some(provider_id) = oidc_provider {
+        if local_enabled {
+            fields.push(h_hairline());
+        } else {
+            fields.push(muted_caption("Single Sign-On is required on this server."));
+        }
+        let label = if !local_enabled && form.submitting {
+            "Opening browser...".to_string()
+        } else {
+            format!("Continue with {}", capitalize_provider(provider_id))
+        };
+        let btn_kind = if local_enabled {
+            BtnKind::Subtle
+        } else {
+            BtnKind::Primary
+        };
         fields.push(full_width_button(
             &label,
             Some(SVG_KEY),
-            BtnKind::Subtle,
+            btn_kind,
             Message::AuthStartOidc,
         ));
 
@@ -218,27 +317,28 @@ pub fn view_login_screen<'a>(form: &'a LoginFormState) -> Element<'a, Message> {
                 .into(),
             );
         }
+    } else if !local_enabled {
+        fields.push(error_banner(
+            "No sign-in methods are enabled on this server.",
+        ));
     }
 
-    let card = widget::container(
-        widget::column::with_children(fields)
-            .spacing(12)
-            .width(Length::Fill),
-    )
-    .width(Length::Fixed(400.0))
-    .padding(24)
-    .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md));
+    fields
+}
 
-    widget::container(card)
+fn error_banner<'a>(err: &'a str) -> Element<'a, Message> {
+    widget::container(tone_caption(err, Tone::Danger))
         .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
+        .padding([8, 10])
         .style(|theme: &cosmic::Theme| {
-            let ct = theme.cosmic();
+            let (_, bg, border) = tone_colors(theme, Tone::Danger);
             cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(Color::from(ct.primary_container_color()))),
-                text_color: Some(alpha(Color::from(ct.on_bg_color()), 0.95)),
+                background: Some(Background::Color(bg)),
+                border: cosmic::iced::Border {
+                    color: border,
+                    width: 1.0,
+                    radius: TOKENS.radius_sm.into(),
+                },
                 ..Default::default()
             }
         })

@@ -77,6 +77,7 @@ pub struct ServerServices {
     pub blobs: Arc<dyn BlobStorage>,
     pub actions: Arc<dyn ActionDispatcher>,
     pub registration_policy: RegistrationPolicy,
+    pub local_auth_enabled: bool,
     pub oidc: Option<Arc<OidcAdapter>>,
     pub rate_limiter: Arc<AuthRateLimiter>,
 }
@@ -108,6 +109,7 @@ impl ServerServices {
             blobs: Arc::new(InMemoryBlobStorage::default()),
             actions: Arc::new(NoopActionDispatcher),
             registration_policy: RegistrationPolicy::Open,
+            local_auth_enabled: true,
             oidc: None,
             rate_limiter: Arc::new(AuthRateLimiter::default()),
         }
@@ -150,6 +152,11 @@ impl ServerServices {
 
     pub fn with_registration_policy(mut self, policy: RegistrationPolicy) -> Self {
         self.registration_policy = policy;
+        self
+    }
+
+    pub fn with_local_auth(mut self, enabled: bool) -> Self {
+        self.local_auth_enabled = enabled;
         self
     }
 
@@ -435,7 +442,7 @@ async fn auth_providers(State(state): State<AppState>) -> Json<AuthProvidersResp
     }
     .to_string();
     Json(AuthProvidersResponse {
-        local: true,
+        local: state.services.local_auth_enabled,
         registration,
         oidc_provider_id: state
             .services
@@ -530,6 +537,9 @@ async fn register_local(
     State(state): State<AppState>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<AuthTokenResponse>), Response> {
+    if !state.services.local_auth_enabled {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
     let ip = state.services.rate_limiter.client_ip(peer, &headers);
     if let Err(retry_after) = state.services.rate_limiter.check_register(&ip) {
         return Err(too_many_requests(retry_after));
@@ -617,6 +627,9 @@ async fn login_local(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<AuthTokenResponse>, Response> {
+    if !state.services.local_auth_enabled {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
     let handle = req.handle.trim().to_lowercase();
     let ip = state.services.rate_limiter.client_ip(peer, &headers);
     if let Err(retry_after) = state.services.rate_limiter.check_login(&ip, &handle) {
@@ -1928,9 +1941,12 @@ pub async fn run_default(config: ServerConfig) -> std::io::Result<()> {
             dev_auth = use_dev_auth,
             "connected SQLite store and LocalFsBlobStorage"
         );
+        let local_auth_enabled = !std::env::var("NYAR_LOCAL_AUTH")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
         let mut services = ServerServices::from_store(store.clone())
             .with_blobs(Arc::new(LocalFsBlobStorage::new(blobs_dir)))
             .with_registration_policy(reg_policy)
+            .with_local_auth(local_auth_enabled)
             .with_rate_limiter(Arc::new(AuthRateLimiter::new(
                 AuthRateLimitConfig::from_env(),
             )));
@@ -3278,5 +3294,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(laptop_me.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn local_auth_disabled_blocks_login_and_register() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let services = ServerServices::from_store(store).with_local_auth(false);
+        let app = router(services);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        let providers: serde_json::Value = http
+            .get(format!("http://{addr}/v1/auth/providers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(providers["local"], serde_json::json!(false));
+
+        let reg = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "password": "alice-strong-password"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::FORBIDDEN);
+
+        let login = http
+            .post(format!("http://{addr}/v1/auth/login"))
+            .json(&serde_json::json!({
+                "handle": "alice",
+                "password": "alice-strong-password"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::FORBIDDEN);
     }
 }
