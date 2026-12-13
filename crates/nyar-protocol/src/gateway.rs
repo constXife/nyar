@@ -3,6 +3,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::CardActionCallback;
 
+/// User presence status in a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceState {
+    Online,
+    OnCall,
+    Focus,
+    Dnd,
+    Offline,
+}
+
+/// Snapshot entry returned by `GET /v1/workspaces/{workspace_id}/presence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPresence {
+    pub user_id: EntityId,
+    pub handle: String,
+    pub status: PresenceState,
+}
+
+/// Body for `PUT /v1/workspaces/{workspace_id}/presence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePresenceRequest {
+    pub status: PresenceState,
+}
+
 /// Frames sent from client to the Gateway WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -84,5 +109,19 @@ pub enum GatewayEvent {
     MemberProfileUpdated {
         workspace_id: EntityId,
         member: WorkspaceMemberInfo,
+    },
+    /// Ephemeral typing indicator (`seq == 0`, not persisted in event log).
+    TypingStarted {
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        user_id: EntityId,
+        handle: String,
+    },
+    /// Ephemeral user presence update (`seq == 0`, not persisted in event log).
+    PresenceChanged {
+        workspace_id: EntityId,
+        user_id: EntityId,
+        handle: String,
+        status: PresenceState,
     },
 }

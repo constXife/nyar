@@ -1,18 +1,20 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use nyar_core::{AuthContext, EntityId, Permissions};
+use nyar_core::{ActorRef, AuthContext, EntityId, Permissions};
 use nyar_db::EventLogStore;
-use nyar_protocol::{ClientFrame, GatewayEvent, ServerFrame};
+use nyar_protocol::{ClientFrame, GatewayEvent, PresenceState, ServerFrame, UserPresence};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::auth::Authorizer;
-use crate::bus::{BusDelivery, DEFAULT_SUBSCRIBER_BUFFER, EventBus, EventSubscription};
+use crate::bus::{
+    BusDelivery, DEFAULT_SUBSCRIBER_BUFFER, EventBus, EventSubscription, SequencedEvent,
+};
 
 const MAX_REPLAY_BATCH: usize = 500;
 const WS_CLOSE_GOING_AWAY: u16 = 1001;
@@ -34,6 +36,118 @@ impl Drop for WsConnectionGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PresenceEntry {
+    handle: String,
+    status: PresenceState,
+    connections: usize,
+}
+
+/// Lightweight in-memory tracker for active user presence per workspace.
+///
+/// Tracks WebSocket connection refcounts so multi-tab users remain online until their
+/// last socket disconnects, and preserves manual status overrides (`OnCall`, `Focus`, `Dnd`).
+#[derive(Default)]
+pub struct PresenceTracker {
+    entries: RwLock<HashMap<(EntityId, EntityId), PresenceEntry>>,
+}
+
+impl PresenceTracker {
+    /// Marks a WebSocket connection for `(ws_id, user_id)` as active.
+    /// Returns `Some(status)` when the user transitions from offline to online.
+    pub fn connect(
+        &self,
+        ws_id: EntityId,
+        user_id: EntityId,
+        handle: String,
+    ) -> Option<PresenceState> {
+        let mut guard = self.entries.write().ok()?;
+        let entry = guard
+            .entry((ws_id, user_id))
+            .or_insert_with(|| PresenceEntry {
+                handle: handle.clone(),
+                status: PresenceState::Online,
+                connections: 0,
+            });
+        entry.handle = handle;
+        let was_offline = entry.connections == 0;
+        entry.connections += 1;
+        if was_offline {
+            if entry.status == PresenceState::Offline {
+                entry.status = PresenceState::Online;
+            }
+            Some(entry.status)
+        } else {
+            None
+        }
+    }
+
+    /// Marks a WebSocket connection as closed.
+    /// Returns `Some((handle, PresenceState::Offline))` when the last connection closes.
+    pub fn disconnect(
+        &self,
+        ws_id: EntityId,
+        user_id: EntityId,
+    ) -> Option<(String, PresenceState)> {
+        let mut guard = self.entries.write().ok()?;
+        let key = (ws_id, user_id);
+        let should_remove = {
+            let entry = guard.get_mut(&key)?;
+            entry.connections = entry.connections.saturating_sub(1);
+            entry.connections == 0
+        };
+        if should_remove {
+            let removed = guard.remove(&key)?;
+            Some((removed.handle, PresenceState::Offline))
+        } else {
+            None
+        }
+    }
+
+    /// Updates a user's explicit presence status in `ws_id`.
+    pub fn set_status(
+        &self,
+        ws_id: EntityId,
+        user_id: EntityId,
+        handle: String,
+        status: PresenceState,
+    ) {
+        if let Ok(mut guard) = self.entries.write() {
+            if status == PresenceState::Offline {
+                guard.remove(&(ws_id, user_id));
+                return;
+            }
+            let entry = guard
+                .entry((ws_id, user_id))
+                .or_insert_with(|| PresenceEntry {
+                    handle: handle.clone(),
+                    status,
+                    connections: 0,
+                });
+            entry.handle = handle;
+            entry.status = status;
+        }
+    }
+
+    /// Returns all currently online / non-offline users in `ws_id`.
+    pub fn list_workspace(&self, ws_id: EntityId) -> Vec<UserPresence> {
+        let Ok(guard) = self.entries.read() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .filter(|((entry_ws, _), entry)| {
+                *entry_ws == ws_id && entry.status != PresenceState::Offline
+            })
+            .map(|((_, user_id), entry)| UserPresence {
+                user_id: *user_id,
+                handle: entry.handle.clone(),
+                status: entry.status,
+            })
+            .collect()
+    }
+}
+
 pub struct GatewaySessionConfig {
     pub initial_workspaces: Vec<EntityId>,
     pub shutdown: watch::Receiver<bool>,
@@ -41,6 +155,7 @@ pub struct GatewaySessionConfig {
     pub ws_heartbeat_interval: Duration,
     pub ws_idle_timeout: Duration,
     pub guard: WsConnectionGuard,
+    pub presence: Arc<PresenceTracker>,
 }
 
 fn event_channel_id(event: &GatewayEvent) -> Option<EntityId> {
@@ -52,9 +167,10 @@ fn event_channel_id(event: &GatewayEvent) -> Option<EntityId> {
         GatewayEvent::CardActionExecuted { callback } => Some(callback.channel_id),
         GatewayEvent::ReactionToggled { channel_id, .. }
         | GatewayEvent::MessageDeleted { channel_id, .. }
-        | GatewayEvent::ChannelDeleted { channel_id, .. } => Some(*channel_id),
+        | GatewayEvent::ChannelDeleted { channel_id, .. }
+        | GatewayEvent::TypingStarted { channel_id, .. } => Some(*channel_id),
         GatewayEvent::ChannelCreated { channel } => Some(channel.id),
-        GatewayEvent::MemberProfileUpdated { .. } => None,
+        GatewayEvent::MemberProfileUpdated { .. } | GatewayEvent::PresenceChanged { .. } => None,
     }
 }
 
@@ -88,9 +204,29 @@ pub async fn handle_socket(
     }
 
     let (sink, mut sub) = EventSubscription::channel(DEFAULT_SUBSCRIBER_BUFFER);
+    let user_actor = match &ctx.actor {
+        ActorRef::User { id, handle } => Some((*id, handle.clone())),
+        _ => None,
+    };
+    let presence = cfg.presence.clone();
     let mut subscribed: HashSet<EntityId> = HashSet::new();
     for ws_id in cfg.initial_workspaces {
         if subscribed.insert(ws_id) {
+            if let Some((user_id, ref handle)) = user_actor
+                && let Some(status) = presence.connect(ws_id, user_id, handle.clone())
+            {
+                bus.publish(SequencedEvent {
+                    workspace_id: ws_id,
+                    seq: 0,
+                    payload: GatewayEvent::PresenceChanged {
+                        workspace_id: ws_id,
+                        user_id,
+                        handle: handle.clone(),
+                        status,
+                    },
+                })
+                .await;
+            }
             bus.subscribe_workspace(ws_id, sink.clone()).await;
         }
     }
@@ -154,6 +290,22 @@ pub async fn handle_socket(
                                     continue;
                                 }
                                 if subscribed.insert(ws_id) {
+                                    if let Some((user_id, ref handle)) = user_actor
+                                        && let Some(status) =
+                                            presence.connect(ws_id, user_id, handle.clone())
+                                    {
+                                        bus.publish(SequencedEvent {
+                                            workspace_id: ws_id,
+                                            seq: 0,
+                                            payload: GatewayEvent::PresenceChanged {
+                                                workspace_id: ws_id,
+                                                user_id,
+                                                handle: handle.clone(),
+                                                status,
+                                            },
+                                        })
+                                        .await;
+                                    }
                                     bus.subscribe_workspace(ws_id, sink.clone()).await;
                                 }
                                 if let Ok(replayed) = events.replay_workspace_events(ws_id, last_seq, MAX_REPLAY_BATCH + 1).await {
@@ -171,10 +323,11 @@ pub async fn handle_socket(
                                             reason: reason.to_string(),
                                         };
                                         if send_frame(&mut sender, &resync).await.is_err() {
-                                            return;
+                                            break;
                                         }
                                         continue;
                                     }
+                                    let mut send_failed = false;
                                     for rec in replayed {
                                         let Ok(payload) = serde_json::from_str::<GatewayEvent>(&rec.payload_json) else {
                                             continue;
@@ -190,15 +343,19 @@ pub async fn handle_socket(
                                             payload,
                                         };
                                         if send_frame(&mut sender, &frame).await.is_err() {
-                                            return;
+                                            send_failed = true;
+                                            break;
                                         }
+                                    }
+                                    if send_failed {
+                                        break;
                                     }
                                 }
                             }
                             ClientFrame::Resume { workspace_id: None, .. } => {}
                             ClientFrame::Ping => {
                                 if send_frame(&mut sender, &ServerFrame::Pong).await.is_err() {
-                                    return;
+                                    break;
                                 }
                             }
                         }
@@ -220,16 +377,25 @@ pub async fn handle_socket(
                         {
                             continue;
                         }
-                        let entry = last_sent_seq.entry(ev.workspace_id).or_insert(0);
-                        if ev.seq > *entry {
-                            *entry = ev.seq;
-                            if sender
+                        let should_send = if ev.seq == 0 {
+                            // Ephemeral event (e.g. typing / presence): deliver without advancing seq.
+                            true
+                        } else {
+                            let entry = last_sent_seq.entry(ev.workspace_id).or_insert(0);
+                            if ev.seq > *entry {
+                                *entry = ev.seq;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_send
+                            && sender
                                 .send(WsMessage::Text(published.serialized_frame.as_ref().into()))
                                 .await
                                 .is_err()
-                            {
-                                return;
-                            }
+                        {
+                            break;
                         }
                     }
                     Some(BusDelivery::Lagged { workspace_id }) => {
@@ -238,11 +404,29 @@ pub async fn handle_socket(
                             reason: "event_buffer_overflow".into(),
                         };
                         if send_frame(&mut sender, &frame).await.is_err() {
-                            return;
+                            break;
                         }
                     }
                     None => break,
                 }
+            }
+        }
+    }
+
+    if let Some((user_id, _)) = user_actor {
+        for ws_id in subscribed {
+            if let Some((handle, status)) = presence.disconnect(ws_id, user_id) {
+                bus.publish(SequencedEvent {
+                    workspace_id: ws_id,
+                    seq: 0,
+                    payload: GatewayEvent::PresenceChanged {
+                        workspace_id: ws_id,
+                        user_id,
+                        handle,
+                        status,
+                    },
+                })
+                .await;
             }
         }
     }

@@ -128,7 +128,9 @@ impl AppState {
             }
             GatewayEvent::CardActionExecuted { .. }
             | GatewayEvent::ReactionToggled { .. }
-            | GatewayEvent::MemberProfileUpdated { .. } => {}
+            | GatewayEvent::MemberProfileUpdated { .. }
+            | GatewayEvent::TypingStarted { .. }
+            | GatewayEvent::PresenceChanged { .. } => {}
         }
     }
 

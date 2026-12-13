@@ -4,7 +4,7 @@ use cosmic::Element;
 use cosmic::iced::widget::scrollable;
 use cosmic::iced::{Alignment, Background, Border, Color, Length};
 use cosmic::widget;
-use nyar_client::WorkspaceMemberInfo;
+use nyar_client::{PresenceState, WorkspaceMemberInfo};
 use nyar_core::{CardStatus, ChannelKind, EntityId};
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
@@ -699,13 +699,16 @@ pub const RIGHT_PANEL_WIDTH: f32 = 300.0;
 pub fn view_right_panel<'a>(
     right_view: &'a RightView,
     members: &'a [WorkspaceMemberInfo],
+    member_presence: &'a HashMap<EntityId, PresenceState>,
     invite_handle: &'a str,
     avatar_cache: &'a HashMap<String, widget::image::Handle>,
     overlay: bool,
 ) -> Option<Element<'a, Message>> {
     let content = match right_view {
         RightView::Hidden | RightView::Search => return None,
-        RightView::Members => view_members_panel(members, invite_handle, avatar_cache),
+        RightView::Members => {
+            view_members_panel(members, member_presence, invite_handle, avatar_cache)
+        }
         RightView::Profile(username) => view_profile_panel(username, members, avatar_cache),
     };
 
@@ -768,12 +771,13 @@ fn close_panel_btn<'a>() -> Element<'a, Message> {
 
 fn view_members_panel<'a>(
     members: &'a [WorkspaceMemberInfo],
+    member_presence: &'a HashMap<EntityId, PresenceState>,
     invite_handle: &'a str,
     avatar_cache: &'a HashMap<String, widget::image::Handle>,
 ) -> Element<'a, Message> {
     let count_str = members.len().to_string();
 
-    let mut col = widget::column::with_capacity(members.len() + 10)
+    let mut col = widget::column::with_capacity(members.len() + 12)
         .spacing(5)
         .height(Length::Fill)
         .push(
@@ -791,20 +795,54 @@ fn view_members_panel<'a>(
     if members.is_empty() {
         col = col.push(widget::container(muted_caption("No members loaded yet.")).padding([8, 4]));
     } else {
-        col = col.push(muted_caption(&format!("WORKSPACE — {}", members.len())));
+        let mut online_members = Vec::new();
+        let mut offline_members = Vec::new();
         for m in members {
-            let role_tag = m.roles.first().map(|r| r.as_str());
-            let avatar_handle = m
-                .avatar_blob_sha256
-                .as_deref()
-                .and_then(|sha| avatar_cache.get(sha));
-            col = col.push(member_row(
-                &m.handle,
-                &m.display_name,
-                avatar_handle,
-                true,
-                role_tag,
-            ));
+            let is_online = member_presence
+                .get(&m.user_id)
+                .is_some_and(|st| *st != PresenceState::Offline);
+            if is_online {
+                online_members.push(m);
+            } else {
+                offline_members.push(m);
+            }
+        }
+        if !online_members.is_empty() {
+            col = col.push(muted_caption(&format!("ONLINE — {}", online_members.len())));
+            for m in online_members {
+                let role_tag = m.roles.first().map(|r| r.as_str());
+                let avatar_handle = m
+                    .avatar_blob_sha256
+                    .as_deref()
+                    .and_then(|sha| avatar_cache.get(sha));
+                col = col.push(member_row(
+                    &m.handle,
+                    &m.display_name,
+                    avatar_handle,
+                    true,
+                    role_tag,
+                ));
+            }
+        }
+        if !offline_members.is_empty() {
+            col = col.push(muted_caption(&format!(
+                "OFFLINE — {}",
+                offline_members.len()
+            )));
+            for m in offline_members {
+                let role_tag = m.roles.first().map(|r| r.as_str());
+                let avatar_handle = m
+                    .avatar_blob_sha256
+                    .as_deref()
+                    .and_then(|sha| avatar_cache.get(sha));
+                col = col.push(member_row(
+                    &m.handle,
+                    &m.display_name,
+                    avatar_handle,
+                    false,
+                    role_tag,
+                ));
+            }
         }
     }
 

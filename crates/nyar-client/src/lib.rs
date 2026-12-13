@@ -9,8 +9,9 @@ use nyar_protocol::{
     CardActionCallback, ClientFrame, CreateChannelRequest, CreateWorkspaceRequest,
     EditMessageRequest, ExecuteCardActionRequest, GatewayEvent, ReactionSummary,
     SendMessageRequest, ServerFrame, ToggleReactionRequest, UpdateMemberProfileRequest,
-    UpsertCardRequest,
+    UpdatePresenceRequest, UpsertCardRequest,
 };
+pub use nyar_protocol::{PresenceState, UserPresence};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -731,6 +732,52 @@ impl NyarClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn list_presence(
+        &self,
+        workspace_id: EntityId,
+    ) -> Result<Vec<UserPresence>, ClientError> {
+        let resp = self
+            .auth(self.http.get(format!(
+                "{}/v1/workspaces/{workspace_id}/presence",
+                self.base_url
+            )))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn update_presence(
+        &self,
+        workspace_id: EntityId,
+        status: PresenceState,
+    ) -> Result<(), ClientError> {
+        self.auth(self.http.put(format!(
+            "{}/v1/workspaces/{workspace_id}/presence",
+            self.base_url
+        )))
+        .json(&UpdatePresenceRequest { status })
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn send_typing(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+    ) -> Result<(), ClientError> {
+        self.auth(self.http.post(format!(
+            "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/typing",
+            self.base_url
+        )))
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
     pub async fn search(
         &self,
         workspace_id: EntityId,
@@ -834,8 +881,11 @@ impl NyarClient {
                                         seq,
                                         payload,
                                     } => {
-                                        let entry = last_seq_by_ws.entry(workspace_id).or_insert(0);
-                                        *entry = (*entry).max(seq);
+                                        if seq > 0 {
+                                            let entry =
+                                                last_seq_by_ws.entry(workspace_id).or_insert(0);
+                                            *entry = (*entry).max(seq);
+                                        }
                                         if tx.send(GatewayUpdate::Event(payload)).await.is_err() {
                                             return;
                                         }

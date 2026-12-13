@@ -34,7 +34,8 @@ use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
     CardActionCallback, CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest,
     ExecuteCardActionRequest, GatewayEvent, InitUploadRequest, InitUploadResponse, ReactionSummary,
-    SendMessageRequest, ToggleReactionRequest, UpdateMemberProfileRequest, UpsertCardRequest,
+    SendMessageRequest, ToggleReactionRequest, UpdateMemberProfileRequest, UpdatePresenceRequest,
+    UpsertCardRequest, UserPresence,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
@@ -50,7 +51,7 @@ use crate::blob::{
     LocalFsBlobStorage, UploadPlan, validate_sha256,
 };
 use crate::bus::{EventBus, InMemoryEventBus, SequencedEvent};
-use crate::gateway::{GatewaySessionConfig, WsConnectionGuard};
+use crate::gateway::{GatewaySessionConfig, PresenceTracker, WsConnectionGuard};
 use crate::lease::{LocalSchedulerLock, SchedulerLock};
 use crate::oidc::{OidcAdapter, OidcConfig, OidcError, OidcStartResponse, OidcStateStore};
 use crate::rate_limit::{
@@ -104,6 +105,7 @@ pub struct ServerServices {
     password_hash_semaphore: Arc<Semaphore>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     shutdown_rx: watch::Receiver<bool>,
+    presence: Arc<PresenceTracker>,
 }
 
 impl ServerServices {
@@ -150,6 +152,7 @@ impl ServerServices {
             password_hash_semaphore: Arc::new(Semaphore::new(8)),
             shutdown_tx: Arc::new(shutdown_tx),
             shutdown_rx,
+            presence: Arc::new(PresenceTracker::default()),
         }
     }
 
@@ -541,6 +544,14 @@ pub fn router(services: ServerServices) -> Router {
         .route(
             "/v1/workspaces/{workspace_id}/cards/{entity_key}/actions",
             post(execute_card_action),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/presence",
+            get(list_presence).put(update_presence),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/channels/{channel_id}/typing",
+            post(send_typing),
         )
         .route("/v1/workspaces/{workspace_id}/search", get(search_messages))
         .route(
@@ -1218,6 +1229,7 @@ async fn ws_gateway(
         ws_heartbeat_interval: state.services.ws_heartbeat_interval,
         ws_idle_timeout: state.services.ws_idle_timeout,
         guard,
+        presence: state.services.presence.clone(),
     };
     Ok(ws
         .on_upgrade(move |socket| gateway::handle_socket(socket, ctx, authorizer, bus, events, cfg))
@@ -1230,6 +1242,83 @@ fn service_unavailable_retry_after(seconds: u64) -> Response {
         resp.headers_mut().insert(header::RETRY_AFTER, val);
     }
     resp
+}
+
+async fn list_presence(
+    headers: HeaderMap,
+    Path(workspace_id): Path<EntityId>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<UserPresence>>, StatusCode> {
+    let _ctx = state
+        .authorize(&headers, workspace_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
+    Ok(Json(state.services.presence.list_workspace(workspace_id)))
+}
+
+async fn update_presence(
+    headers: HeaderMap,
+    Path(workspace_id): Path<EntityId>,
+    State(state): State<AppState>,
+    Json(req): Json<UpdatePresenceRequest>,
+) -> Result<StatusCode, StatusCode> {
+    let ctx = state
+        .authorize(&headers, workspace_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
+    let ActorRef::User { id, handle } = ctx.actor else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    state
+        .services
+        .presence
+        .set_status(workspace_id, id, handle.clone(), req.status);
+    state
+        .services
+        .bus
+        .publish(SequencedEvent {
+            workspace_id,
+            seq: 0,
+            payload: GatewayEvent::PresenceChanged {
+                workspace_id,
+                user_id: id,
+                handle,
+                status: req.status,
+            },
+        })
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn send_typing(
+    headers: HeaderMap,
+    Path((workspace_id, channel_id)): Path<(EntityId, EntityId)>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, StatusCode> {
+    let ctx = state
+        .authorize(
+            &headers,
+            workspace_id,
+            Permissions::SEND_MESSAGES,
+            Some(channel_id),
+        )
+        .await?;
+    let ActorRef::User { id, handle } = ctx.actor else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    state
+        .services
+        .bus
+        .publish(SequencedEvent {
+            workspace_id,
+            seq: 0,
+            payload: GatewayEvent::TypingStarted {
+                workspace_id,
+                channel_id,
+                user_id: id,
+                handle,
+            },
+        })
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_workspaces(
@@ -5145,5 +5234,120 @@ mod tests {
             .await
             .expect("local lock acquired");
         assert_eq!(report.pruned_tmp_blobs, 0);
+    }
+
+    #[tokio::test]
+    async fn presence_and_typing_endpoints_broadcast_ephemeral_events() {
+        let store = Arc::new(InMemoryStore::default());
+        let services = ServerServices::from_store(store.clone());
+        let bus = services.bus.clone();
+        let app = router(services);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        let ws: Workspace = http
+            .post(format!("http://{addr}/v1/workspaces"))
+            .header("x-nyar-user", "alice")
+            .json(&CreateWorkspaceRequest {
+                name: "Live".into(),
+                slug: "live".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch: Channel = http
+            .post(format!("http://{addr}/v1/workspaces/{}/channels", ws.id))
+            .header("x-nyar-user", "alice")
+            .json(&CreateChannelRequest {
+                name: "general".into(),
+                kind: nyar_core::ChannelKind::Text,
+                encrypted: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let (sink, mut sub) = crate::bus::EventSubscription::channel(16);
+        bus.subscribe_workspace(ws.id, sink).await;
+
+        // PUT /presence updates state and emits ephemeral PresenceChanged (seq == 0)
+        let put_resp = http
+            .put(format!("http://{addr}/v1/workspaces/{}/presence", ws.id))
+            .header("x-nyar-user", "alice")
+            .json(&UpdatePresenceRequest {
+                status: nyar_protocol::PresenceState::Focus,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::NO_CONTENT);
+
+        let list: Vec<UserPresence> = http
+            .get(format!("http://{addr}/v1/workspaces/{}/presence", ws.id))
+            .header("x-nyar-user", "alice")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].handle, "alice");
+        assert_eq!(list[0].status, nyar_protocol::PresenceState::Focus);
+
+        let ev1 = sub.recv().await.unwrap();
+        match ev1 {
+            crate::bus::BusDelivery::Event(p) => {
+                assert_eq!(p.event.seq, 0);
+                assert!(matches!(
+                    p.event.payload,
+                    GatewayEvent::PresenceChanged {
+                        status: nyar_protocol::PresenceState::Focus,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("unexpected bus delivery: {other:?}"),
+        }
+
+        // POST /typing emits ephemeral TypingStarted (seq == 0)
+        let typing_resp = http
+            .post(format!(
+                "http://{addr}/v1/workspaces/{}/channels/{}/typing",
+                ws.id, ch.id
+            ))
+            .header("x-nyar-user", "alice")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(typing_resp.status(), StatusCode::NO_CONTENT);
+
+        let ev2 = sub.recv().await.unwrap();
+        match ev2 {
+            crate::bus::BusDelivery::Event(p) => {
+                assert_eq!(p.event.seq, 0);
+                assert!(matches!(
+                    p.event.payload,
+                    GatewayEvent::TypingStarted { channel_id, .. } if channel_id == ch.id
+                ));
+            }
+            other => panic!("unexpected bus delivery: {other:?}"),
+        }
     }
 }

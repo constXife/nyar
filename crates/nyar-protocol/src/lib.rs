@@ -7,5 +7,7 @@ pub use chat::{
     InitUploadResponse, ReactionSummary, SendMessageRequest, ToggleReactionRequest,
     UpdateMemberProfileRequest,
 };
-pub use gateway::{ClientFrame, GatewayEvent, ServerFrame};
+pub use gateway::{
+    ClientFrame, GatewayEvent, PresenceState, ServerFrame, UpdatePresenceRequest, UserPresence,
+};
 pub use webhook::{CardActionCallback, ExecuteCardActionRequest, UpsertCardRequest};

@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use cosmic::iced::widget::text_editor;
 use cosmic::iced::window;
 use nyar_client::{
-    AuthProvidersInfo, AuthSessionResponse, GatewayUpdate, SessionInfo, WorkspaceMemberInfo,
+    AuthProvidersInfo, AuthSessionResponse, GatewayUpdate, PresenceState, SessionInfo,
+    UserPresence, WorkspaceMemberInfo,
 };
 use nyar_core::{
     Channel, EntityId, LiveCard, Message as ChatMessage, SearchPage, SearchSort, Workspace,
@@ -63,6 +64,15 @@ impl PresenceStatus {
             Self::OnCall => "On-call",
             Self::Focus => "Focus",
             Self::Dnd => "Do Not Disturb",
+        }
+    }
+
+    pub const fn to_protocol(self) -> PresenceState {
+        match self {
+            Self::Online => PresenceState::Online,
+            Self::OnCall => PresenceState::OnCall,
+            Self::Focus => PresenceState::Focus,
+            Self::Dnd => PresenceState::Dnd,
         }
     }
 }
@@ -236,11 +246,13 @@ pub enum Message {
         channels: Vec<Channel>,
         cards: Vec<LiveCard>,
         members: Vec<WorkspaceMemberInfo>,
+        presence: Vec<UserPresence>,
     },
     WorkspaceLoaded {
         channels: Vec<Channel>,
         cards: Vec<LiveCard>,
         members: Vec<WorkspaceMemberInfo>,
+        presence: Vec<UserPresence>,
     },
     MembersLoaded(Vec<WorkspaceMemberInfo>),
     InviteHandleChanged(String),
@@ -351,6 +363,8 @@ pub enum Message {
     ToggleSelfProfileMenu,
     CloseSelfProfileMenu,
     SetPresence(PresenceStatus),
+    WindowFocusChanged(bool),
+    TypingCleanupTick,
     ResizeSidebar(f32),
     ToggleSidebar,
     WindowResized(f32),

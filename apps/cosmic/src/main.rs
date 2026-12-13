@@ -11,7 +11,7 @@ mod widgets;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::core::layout::Limits;
@@ -22,7 +22,9 @@ use cosmic::iced::{
 use cosmic::widget;
 use cosmic::{Application, Element, executor};
 use futures_util::SinkExt;
-use nyar_client::{ClientError, GatewayUpdate, NyarClient, SessionInfo, WorkspaceMemberInfo};
+use nyar_client::{
+    ClientError, GatewayUpdate, NyarClient, PresenceState, SessionInfo, WorkspaceMemberInfo,
+};
 use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
 use nyar_core::{
     ActorRef, ChannelKind, EntityId, MessageContent, ParsedSearchQuery, SearchHitKind,
@@ -166,6 +168,10 @@ struct App {
     workspaces: Vec<WorkspaceProfile>,
     active_workspace_idx: usize,
     workspace_members: Vec<WorkspaceMemberInfo>,
+    member_presence: HashMap<EntityId, PresenceState>,
+    typing_users: HashMap<(EntityId, EntityId), (String, Instant)>,
+    last_typing_sent: Option<(EntityId, Instant)>,
+    window_focused: bool,
     avatar_cache: HashMap<String, widget::image::Handle>,
     avatar_fetching: HashSet<String>,
     profile_edit_display_name: String,
@@ -307,6 +313,10 @@ impl cosmic::Application for App {
                 workspaces: default_workspaces(),
                 active_workspace_idx: 0,
                 workspace_members: Vec::new(),
+                member_presence: HashMap::new(),
+                typing_users: HashMap::new(),
+                last_typing_sent: None,
+                window_focused: true,
                 avatar_cache: HashMap::new(),
                 avatar_fetching: HashSet::new(),
                 profile_edit_display_name: String::new(),
@@ -600,9 +610,16 @@ impl cosmic::Application for App {
                 channels,
                 cards,
                 members,
+                presence,
             } => {
                 self.last_error = None;
                 self.workspace_members = members;
+                self.member_presence = presence
+                    .into_iter()
+                    .filter(|p| p.status != PresenceState::Offline)
+                    .map(|p| (p.user_id, p.status))
+                    .collect();
+                self.typing_users.clear();
                 if !workspaces.is_empty() {
                     let handle = self.state.username.clone();
                     self.workspaces = workspaces
@@ -671,6 +688,7 @@ impl cosmic::Application for App {
                 channels,
                 cards,
                 members,
+                presence,
             } => {
                 self.save_active_channel_draft();
                 self.save_active_thread_draft();
@@ -678,6 +696,12 @@ impl cosmic::Application for App {
                 self.channel_menu_open = false;
                 self.confirm_delete_channel = None;
                 self.workspace_members = members;
+                self.member_presence = presence
+                    .into_iter()
+                    .filter(|p| p.status != PresenceState::Offline)
+                    .map(|p| (p.user_id, p.status))
+                    .collect();
+                self.typing_users.clear();
                 self.reactions_by_message.clear();
                 self.center_view = CenterView::Channel;
                 self.state.set_channels(channels);
@@ -1949,11 +1973,30 @@ impl cosmic::Application for App {
                 self.self_profile_menu_open = false;
             }
             Message::SetPresence(status) => {
+                let mut ws_id_to_sync = None;
                 if let Some(ws) = self.workspaces.get_mut(self.active_workspace_idx) {
                     ws.presence = status;
+                    ws_id_to_sync = ws.id;
                     self.toast = Some(format!("Presence in {} set to {}", ws.name, status.label()));
                 }
                 self.self_profile_menu_open = false;
+                if let Some(ws_id) = ws_id_to_sync {
+                    let client = self.client.clone();
+                    let proto_status = status.to_protocol();
+                    return Task::perform(
+                        async move {
+                            let _ = client.update_presence(ws_id, proto_status).await;
+                        },
+                        |()| cosmic::Action::App(Message::Noop),
+                    );
+                }
+            }
+            Message::WindowFocusChanged(focused) => {
+                self.window_focused = focused;
+            }
+            Message::TypingCleanupTick => {
+                self.typing_users
+                    .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(5));
             }
             Message::ResizeSidebar(width) => {
                 self.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
@@ -1970,10 +2013,37 @@ impl cosmic::Application for App {
                 self.in_voice = !self.in_voice;
             }
             Message::DraftAction(action) => {
+                let is_edit = action.is_edit();
                 self.draft_content.perform(action);
                 let text = self.draft_text();
                 if text.starts_with('/') || active_mention_query(&text).is_some() {
                     self.composer_popover = ComposerPopover::None;
+                }
+                if is_edit
+                    && !text.trim().is_empty()
+                    && let (Some(ws_id), Some(ch_id)) = (
+                        self.workspaces
+                            .get(self.active_workspace_idx)
+                            .and_then(|w| w.id),
+                        self.state.active_channel_id,
+                    )
+                {
+                    let should_send = match self.last_typing_sent {
+                        Some((last_ch, last_at)) if last_ch == ch_id => {
+                            last_at.elapsed() >= Duration::from_secs(3)
+                        }
+                        _ => true,
+                    };
+                    if should_send {
+                        self.last_typing_sent = Some((ch_id, Instant::now()));
+                        let client = self.client.clone();
+                        return Task::perform(
+                            async move {
+                                let _ = client.send_typing(ws_id, ch_id).await;
+                            },
+                            |()| cosmic::Action::App(Message::Noop),
+                        );
+                    }
                 }
             }
             Message::ThreadDraftChanged(value) => {
@@ -2516,7 +2586,71 @@ impl cosmic::Application for App {
                                 | GatewayEvent::ReactionToggled { .. }
                                 | GatewayEvent::MessageDeleted { .. }
                                 | GatewayEvent::ChannelDeleted { .. }
-                                | GatewayEvent::MemberProfileUpdated { .. } => {}
+                                | GatewayEvent::MemberProfileUpdated { .. }
+                                | GatewayEvent::TypingStarted { .. }
+                                | GatewayEvent::PresenceChanged { .. } => {}
+                            }
+                        }
+                        if let GatewayEvent::PresenceChanged {
+                            workspace_id,
+                            user_id,
+                            status,
+                            ..
+                        } = &event
+                            && active_ws_id == Some(*workspace_id)
+                        {
+                            if *status == PresenceState::Offline {
+                                self.member_presence.remove(user_id);
+                            } else {
+                                self.member_presence.insert(*user_id, *status);
+                            }
+                        }
+                        if let GatewayEvent::TypingStarted {
+                            workspace_id,
+                            channel_id,
+                            user_id,
+                            handle,
+                        } = &event
+                            && active_ws_id == Some(*workspace_id)
+                            && handle != &self.state.username
+                        {
+                            self.typing_users
+                                .insert((*channel_id, *user_id), (handle.clone(), Instant::now()));
+                        }
+                        if let GatewayEvent::MessageCreated { message } = &event {
+                            if let ActorRef::User { id, .. } = &message.author {
+                                self.typing_users.remove(&(message.channel_id, *id));
+                            }
+                            let is_self = match &message.author {
+                                ActorRef::User { handle, .. } => handle == &self.state.username,
+                                _ => false,
+                            };
+                            let is_dnd = self
+                                .workspaces
+                                .get(self.active_workspace_idx)
+                                .is_some_and(|w| w.presence == crate::message::PresenceStatus::Dnd);
+                            let in_other_channel =
+                                self.state.active_channel_id != Some(message.channel_id);
+                            if !is_self && !is_dnd && (!self.window_focused || in_other_channel) {
+                                let ch_label = self
+                                    .state
+                                    .channels
+                                    .iter()
+                                    .find(|c| c.id == message.channel_id)
+                                    .map(|c| format!("#{}", c.name))
+                                    .unwrap_or_else(|| "nyar".to_string());
+                                let author_label = match &message.author {
+                                    ActorRef::User { handle, .. } => format!("@{handle}"),
+                                    ActorRef::App { name, .. } => name.clone(),
+                                };
+                                let summary = format!("{ch_label} · {author_label}");
+                                let preview: String = match &message.content {
+                                    MessageContent::Plaintext { body } => {
+                                        body.chars().take(140).collect()
+                                    }
+                                    _ => "Encrypted message".to_string(),
+                                };
+                                spawn_desktop_notification(summary, preview);
                             }
                         }
                         let mut avatar_fetch_task = Task::none();
@@ -2604,9 +2738,18 @@ impl cosmic::Application for App {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        cosmic::iced::event::listen_with(|event, _status, _id| {
-            if let cosmic::iced::Event::Window(window::Event::Resized(size)) = event {
-                return Some(Message::WindowResized(size.width));
+        let events_sub = cosmic::iced::event::listen_with(|event, _status, _id| {
+            match event {
+                cosmic::iced::Event::Window(window::Event::Resized(size)) => {
+                    return Some(Message::WindowResized(size.width));
+                }
+                cosmic::iced::Event::Window(window::Event::Focused) => {
+                    return Some(Message::WindowFocusChanged(true));
+                }
+                cosmic::iced::Event::Window(window::Event::Unfocused) => {
+                    return Some(Message::WindowFocusChanged(false));
+                }
+                _ => {}
             }
             let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key, modifiers, ..
@@ -2646,7 +2789,17 @@ impl cosmic::Application for App {
                 }
                 _ => None,
             }
-        })
+        });
+
+        if self.typing_users.is_empty() {
+            events_sub
+        } else {
+            Subscription::batch(vec![
+                events_sub,
+                cosmic::iced::time::every(Duration::from_secs(1))
+                    .map(|_| Message::TypingCleanupTick),
+            ])
+        }
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
@@ -2681,6 +2834,7 @@ impl cosmic::Application for App {
             view_right_panel(
                 &self.right_view,
                 &self.workspace_members,
+                &self.member_presence,
                 &self.invite_handle_input,
                 &self.avatar_cache,
                 right_as_overlay,
@@ -3796,6 +3950,32 @@ impl App {
             .padding([0, 22]);
             col = col.push(edit_banner);
         }
+        if let Some(ch_id) = self.state.active_channel_id {
+            let mut active_typers: Vec<&str> = self
+                .typing_users
+                .iter()
+                .filter(|((c, _), (_, seen))| {
+                    *c == ch_id && seen.elapsed() < Duration::from_secs(5)
+                })
+                .map(|(_, (handle, _))| handle.as_str())
+                .collect();
+            active_typers.sort_unstable();
+            if !active_typers.is_empty() {
+                let label = match active_typers.as_slice() {
+                    [a] => format!("{a} is typing…"),
+                    [a, b] => format!("{a} and {b} are typing…"),
+                    [a, b, rest @ ..] => {
+                        format!("{a}, {b} and {} others are typing…", rest.len())
+                    }
+                    [] => String::new(),
+                };
+                col = col.push(
+                    widget::container(muted_caption(&label))
+                        .width(Length::Fill)
+                        .padding([0, 26]),
+                );
+            }
+        }
         col.push(composer).into()
     }
 
@@ -4363,15 +4543,17 @@ fn bootstrap_task(client: NyarClient) -> Task<Message> {
                 .await
                 .map_err(|e| BootstrapErr::Other(humanize_client_error(&e)))?;
             let members = client.list_members(ws.id).await.unwrap_or_default();
-            Ok::<_, BootstrapErr>((workspaces, channels, cards, members))
+            let presence = client.list_presence(ws.id).await.unwrap_or_default();
+            Ok::<_, BootstrapErr>((workspaces, channels, cards, members, presence))
         },
         |res| match res {
-            Ok((workspaces, channels, cards, members)) => {
+            Ok((workspaces, channels, cards, members, presence)) => {
                 cosmic::Action::App(Message::Bootstrapped {
                     workspaces,
                     channels,
                     cards,
                     members,
+                    presence,
                 })
             }
             Err(BootstrapErr::Unauthorized) => cosmic::Action::App(Message::AuthRequired),
@@ -4392,17 +4574,32 @@ fn load_workspace_task(client: NyarClient, workspace_id: EntityId) -> Task<Messa
                 .await
                 .map_err(|e| humanize_client_error(&e))?;
             let members = client.list_members(workspace_id).await.unwrap_or_default();
-            Ok::<_, String>((channels, cards, members))
+            let presence = client.list_presence(workspace_id).await.unwrap_or_default();
+            Ok::<_, String>((channels, cards, members, presence))
         },
         |res| match res {
-            Ok((channels, cards, members)) => cosmic::Action::App(Message::WorkspaceLoaded {
-                channels,
-                cards,
-                members,
-            }),
+            Ok((channels, cards, members, presence)) => {
+                cosmic::Action::App(Message::WorkspaceLoaded {
+                    channels,
+                    cards,
+                    members,
+                    presence,
+                })
+            }
             Err(err) => cosmic::Action::App(Message::Error(err)),
         },
     )
+}
+
+fn spawn_desktop_notification(summary: String, body: String) {
+    tokio::task::spawn_blocking(move || {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=nyar", "--urgency=normal", "--", &summary, &body])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
 }
 
 fn gateway_task(client: NyarClient, gen_id: u64) -> Task<Message> {
