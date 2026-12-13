@@ -366,6 +366,7 @@ pub fn view_sidebar<'a>(
     new_channel_name: &'a str,
     creating_workspace: bool,
     new_workspace_name: &'a str,
+    is_live_server: bool,
 ) -> Element<'a, Message> {
     let (dot_color, conn_label) = match &state.connection {
         ConnectionState::Connected => (
@@ -587,10 +588,15 @@ pub fn view_sidebar<'a>(
         }
     }
     if dm_count == 0 {
-        dms_col = dms_col
-            .push(member_row("alice", true, None))
-            .push(member_row("bob", true, None))
-            .push(member_row("ops-agent", true, Some("BOT")));
+        if is_live_server {
+            dms_col = dms_col
+                .push(widget::container(muted_caption("No direct messages yet")).padding([2, 6]));
+        } else {
+            dms_col = dms_col
+                .push(member_row("alice", true, None))
+                .push(member_row("bob", true, None))
+                .push(member_row("ops-agent", true, Some("BOT")));
+        }
     }
 
     let mut sidebar_items: Vec<Element<'_, Message>> = vec![

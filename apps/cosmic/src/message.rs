@@ -258,7 +258,7 @@ pub enum Message {
     SendMessage,
     SendFinished(Result<(), String>),
     CardActionClicked(String),
-    Gateway(GatewayUpdate),
+    Gateway(u64, GatewayUpdate),
     CaptureScreenshot,
     ScreenshotCaptured(window::Screenshot),
     Error(String),

@@ -113,6 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 struct App {
     core: Core,
     client: NyarClient,
+    gateway_gen: u64,
     show_login: bool,
     login_form: LoginFormState,
     local_cache: Option<WorkspaceLocalCache>,
@@ -191,13 +192,14 @@ impl cosmic::Application for App {
         let initial_task = if flags.force_login {
             fetch_providers_task(client.clone())
         } else {
-            Task::batch([bootstrap_task(client.clone()), gateway_task(client.clone())])
+            bootstrap_task(client.clone())
         };
 
         (
             Self {
                 core,
                 client,
+                gateway_gen: 0,
                 show_login: flags.force_login,
                 login_form,
                 local_cache: None,
@@ -244,6 +246,7 @@ impl cosmic::Application for App {
         match message {
             Message::AuthRequired => {
                 session::clear_session();
+                self.gateway_gen = self.gateway_gen.wrapping_add(1);
                 self.show_login = true;
                 self.login_form.submitting = false;
                 self.login_form.oidc_pending_url = None;
@@ -369,10 +372,7 @@ impl cosmic::Application for App {
                 self.login_form.submitting = false;
                 self.login_form.oidc_pending_url = None;
                 self.login_form.error = None;
-                return Task::batch([
-                    bootstrap_task(self.client.clone()),
-                    gateway_task(self.client.clone()),
-                ]);
+                return bootstrap_task(self.client.clone());
             }
             Message::AuthOidcCompleted(Err(err)) => {
                 self.login_form.submitting = false;
@@ -402,10 +402,7 @@ impl cosmic::Application for App {
                 self.login_form.oidc_pending_url = None;
                 self.login_form.error = None;
                 self.login_form.token_paste.clear();
-                return Task::batch([
-                    bootstrap_task(self.client.clone()),
-                    gateway_task(self.client.clone()),
-                ]);
+                return bootstrap_task(self.client.clone());
             }
             Message::AuthSucceeded(session_resp) => {
                 let server_url = self.login_form.server_url.trim().to_string();
@@ -420,10 +417,7 @@ impl cosmic::Application for App {
                 self.login_form.submitting = false;
                 self.login_form.password.clear();
                 self.login_form.error = None;
-                return Task::batch([
-                    bootstrap_task(self.client.clone()),
-                    gateway_task(self.client.clone()),
-                ]);
+                return bootstrap_task(self.client.clone());
             }
             Message::AuthFailed(err) => {
                 self.login_form.submitting = false;
@@ -433,6 +427,7 @@ impl cosmic::Application for App {
                 let old_client = self.client.clone();
                 let server_url = self.client.base_url().to_string();
                 session::clear_session();
+                self.gateway_gen = self.gateway_gen.wrapping_add(1);
                 self.self_profile_menu_open = false;
                 self.client = NyarClient::new(&server_url);
                 self.show_login = true;
@@ -495,9 +490,12 @@ impl cosmic::Application for App {
                 }
                 self.state.set_channels(channels);
                 self.state.set_cards(cards);
+                self.gateway_gen = self.gateway_gen.wrapping_add(1);
+                let mut tasks = vec![gateway_task(self.client.clone(), self.gateway_gen)];
                 if let Some(channel_id) = self.state.active_channel_id {
-                    return self.fetch_messages_task(channel_id);
+                    tasks.push(self.fetch_messages_task(channel_id));
                 }
+                return Task::batch(tasks);
             }
             Message::WorkspaceLoaded {
                 channels,
@@ -510,9 +508,12 @@ impl cosmic::Application for App {
                 self.center_view = CenterView::Channel;
                 self.state.set_channels(channels);
                 self.state.set_cards(cards);
+                self.gateway_gen = self.gateway_gen.wrapping_add(1);
+                let mut tasks = vec![gateway_task(self.client.clone(), self.gateway_gen)];
                 if let Some(channel_id) = self.state.active_channel_id {
-                    return self.fetch_messages_task(channel_id);
+                    tasks.push(self.fetch_messages_task(channel_id));
                 }
+                return Task::batch(tasks);
             }
             Message::MembersLoaded(members) => {
                 self.workspace_members = members;
@@ -1279,58 +1280,65 @@ impl cosmic::Application for App {
             Message::SendFinished(Ok(())) => {
                 self.last_error = None;
             }
-            Message::Gateway(update) => match update {
-                GatewayUpdate::Connected { .. } => {
-                    self.state.connection = ConnectionState::Connected;
-                    self.last_error = None;
+            Message::Gateway(gen_id, update) => {
+                if gen_id != self.gateway_gen {
+                    return Task::none();
                 }
-                GatewayUpdate::Disconnected(reason) => {
-                    self.state.connection = ConnectionState::Disconnected(reason);
-                }
-                GatewayUpdate::Event(event) => {
-                    let refresh_reactions = match &event {
-                        GatewayEvent::ReactionToggled {
-                            workspace_id,
-                            channel_id,
-                            ..
-                        } if self.state.active_channel_id == Some(*channel_id) => {
-                            Some((*workspace_id, *channel_id))
+                match update {
+                    GatewayUpdate::Connected { .. } => {
+                        self.state.connection = ConnectionState::Connected;
+                        self.last_error = None;
+                    }
+                    GatewayUpdate::Disconnected(reason) => {
+                        self.state.connection = ConnectionState::Disconnected(reason);
+                    }
+                    GatewayUpdate::Event(event) => {
+                        let refresh_reactions = match &event {
+                            GatewayEvent::ReactionToggled {
+                                workspace_id,
+                                channel_id,
+                                ..
+                            } if self.state.active_channel_id == Some(*channel_id) => {
+                                Some((*workspace_id, *channel_id))
+                            }
+                            _ => None,
+                        };
+                        if let Some(ref cache) = self.local_cache {
+                            match &event {
+                                GatewayEvent::MessageCreated { message }
+                                | GatewayEvent::MessageUpdated { message } => {
+                                    let _ = cache.upsert_message(message);
+                                }
+                                GatewayEvent::CardUpserted { card, .. } => {
+                                    let _ = cache.upsert_card(card);
+                                }
+                                GatewayEvent::CardActionExecuted { .. }
+                                | GatewayEvent::ReactionToggled { .. }
+                                | GatewayEvent::MessageDeleted { .. }
+                                | GatewayEvent::ChannelDeleted { .. } => {}
+                            }
                         }
-                        _ => None,
-                    };
-                    if let Some(ref cache) = self.local_cache {
-                        match &event {
-                            GatewayEvent::MessageCreated { message }
-                            | GatewayEvent::MessageUpdated { message } => {
-                                let _ = cache.upsert_message(message);
-                            }
-                            GatewayEvent::CardUpserted { card, .. } => {
-                                let _ = cache.upsert_card(card);
-                            }
-                            GatewayEvent::CardActionExecuted { .. }
-                            | GatewayEvent::ReactionToggled { .. }
-                            | GatewayEvent::MessageDeleted { .. }
-                            | GatewayEvent::ChannelDeleted { .. } => {}
+                        self.state.apply_gateway_event(event);
+                        if let Some((ws_id, ch_id)) = refresh_reactions {
+                            let client = self.client.clone();
+                            return Task::perform(
+                                async move {
+                                    client
+                                        .list_channel_reactions(ws_id, ch_id)
+                                        .await
+                                        .unwrap_or_default()
+                                },
+                                |reactions| {
+                                    cosmic::Action::App(Message::ReactionsLoaded { reactions })
+                                },
+                            );
                         }
                     }
-                    self.state.apply_gateway_event(event);
-                    if let Some((ws_id, ch_id)) = refresh_reactions {
-                        let client = self.client.clone();
-                        return Task::perform(
-                            async move {
-                                client
-                                    .list_channel_reactions(ws_id, ch_id)
-                                    .await
-                                    .unwrap_or_default()
-                            },
-                            |reactions| cosmic::Action::App(Message::ReactionsLoaded { reactions }),
-                        );
+                    GatewayUpdate::ResyncRequired { reason, .. } => {
+                        self.last_error = Some(format!("Resync required: {reason}"));
                     }
                 }
-                GatewayUpdate::ResyncRequired { reason, .. } => {
-                    self.last_error = Some(format!("Resync required: {reason}"));
-                }
-            },
+            }
             Message::CaptureScreenshot => {
                 if let Some(id) = self.core.main_window_id() {
                     return window::screenshot(id)
@@ -1387,6 +1395,7 @@ impl cosmic::Application for App {
             &self.new_channel_name,
             self.creating_workspace,
             &self.new_workspace_name,
+            !self.workspace_members.is_empty(),
         );
         let resize_handle = sidebar_resize_handle(self.sidebar_width, Message::ResizeSidebar);
         let center = self.view_center();
@@ -1554,11 +1563,16 @@ impl App {
                 };
                 cosmic::iced::widget::svg::Style { color: Some(color) }
             })));
+        let member_count_label = if self.workspace_members.is_empty() {
+            "5".to_string()
+        } else {
+            self.workspace_members.len().to_string()
+        };
         let members_btn = widget::button::custom(
             widget::container(
                 widget::row::with_children(vec![
                     members_icon.into(),
-                    widget::text::body("5").size(14).into(),
+                    widget::text::body(member_count_label).size(14).into(),
                 ])
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -2177,7 +2191,7 @@ fn load_workspace_task(client: NyarClient, workspace_id: EntityId) -> Task<Messa
     )
 }
 
-fn gateway_task(client: NyarClient) -> Task<Message> {
+fn gateway_task(client: NyarClient, gen_id: u64) -> Task<Message> {
     Task::stream(stream::channel(32, async move |mut output| {
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         tokio::spawn(async move {
@@ -2185,7 +2199,7 @@ fn gateway_task(client: NyarClient) -> Task<Message> {
         });
         while let Some(update) = rx.recv().await {
             if output
-                .send(cosmic::Action::App(Message::Gateway(update)))
+                .send(cosmic::Action::App(Message::Gateway(gen_id, update)))
                 .await
                 .is_err()
             {
