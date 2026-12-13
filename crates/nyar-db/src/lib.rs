@@ -6,7 +6,8 @@ pub use memory::InMemoryStore;
 pub use sqlite::SqliteStore;
 pub use traits::{
     AppTokenRecord, AttachmentStore, AuthStore, CardStore, ChatStore, DbError, EventLogStore,
-    RbacStore, ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
+    RbacStore, ReactionRecord, SearchStore, SessionRecord, WorkspaceInvite, WorkspaceMemberInfo,
+    WorkspaceStore,
 };
 
 #[cfg(test)]

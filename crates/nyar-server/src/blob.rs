@@ -129,6 +129,16 @@ pub trait BlobStorage: Send + Sync {
     ) -> Result<Option<String>, BlobError> {
         Ok(None)
     }
+
+    /// Deletes physical bytes for `(workspace_id, sha256)` when no live attachments reference it.
+    async fn delete(&self, _workspace_id: EntityId, _sha256: &str) -> Result<bool, BlobError> {
+        Ok(false)
+    }
+
+    /// Removes abandoned temporary upload files older than `max_age` (local filesystem GC).
+    async fn prune_tmp(&self, _max_age: std::time::Duration) -> Result<u64, BlobError> {
+        Ok(0)
+    }
 }
 
 fn encode_lower_hex(bytes: &[u8]) -> String {
@@ -298,6 +308,41 @@ impl BlobStorage for LocalFsBlobStorage {
             Err(err) => Err(BlobError::Io(err.to_string())),
         }
     }
+
+    async fn delete(&self, workspace_id: EntityId, sha256: &str) -> Result<bool, BlobError> {
+        validate_sha256(sha256)?;
+        let path = self.path_for(workspace_id, &sha256.to_lowercase());
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(BlobError::Io(err.to_string())),
+        }
+    }
+
+    async fn prune_tmp(&self, max_age: std::time::Duration) -> Result<u64, BlobError> {
+        let mut removed = 0u64;
+        let Ok(mut ws_entries) = tokio::fs::read_dir(&self.root).await else {
+            return Ok(0);
+        };
+        while let Ok(Some(ws_entry)) = ws_entries.next_entry().await {
+            let tmp_dir = ws_entry.path().join("tmp");
+            let Ok(mut files) = tokio::fs::read_dir(&tmp_dir).await else {
+                continue;
+            };
+            while let Ok(Some(file_entry)) = files.next_entry().await {
+                let Ok(meta) = file_entry.metadata().await else {
+                    continue;
+                };
+                if let Ok(modified) = meta.modified()
+                    && modified.elapsed().unwrap_or_default() >= max_age
+                    && tokio::fs::remove_file(file_entry.path()).await.is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
 }
 
 type BlobMap = HashMap<(EntityId, String), Vec<u8>>;
@@ -345,5 +390,15 @@ impl BlobStorage for InMemoryBlobStorage {
             .await
             .get(&(workspace_id, sha256.to_lowercase()))
             .cloned())
+    }
+
+    async fn delete(&self, workspace_id: EntityId, sha256: &str) -> Result<bool, BlobError> {
+        validate_sha256(sha256)?;
+        Ok(self
+            .blobs
+            .write()
+            .await
+            .remove(&(workspace_id, sha256.to_lowercase()))
+            .is_some())
     }
 }

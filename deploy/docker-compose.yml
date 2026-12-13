@@ -1,0 +1,17 @@
+services:
+  nyar-server:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: nyar-server:local
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - nyar_data:/data
+    stop_grace_period: 20s
+
+volumes:
+  nyar_data:

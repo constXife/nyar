@@ -3,6 +3,7 @@ pub mod auth;
 pub mod blob;
 pub mod bus;
 pub mod gateway;
+pub mod gc;
 pub mod lease;
 pub mod oidc;
 pub mod rate_limit;
@@ -21,13 +22,13 @@ use chrono::{Duration, Utc};
 use futures_util::TryStreamExt;
 use nyar_core::{
     ActorRef, Attachment, AttachmentStatus, AttentionLevel, AuthContext, Channel, ChannelOverride,
-    EntityId, LiveCard, Message, Permissions, Role, SearchPage, SearchRequest, SearchSort, User,
-    Workspace,
+    EntityId, LiveCard, Message, Permissions, ReadCursor, Role, SearchPage, SearchRequest,
+    SearchSort, User, Workspace,
 };
 use nyar_db::{
     AppTokenRecord, AttachmentStore, AuthStore, CardStore, ChatStore, DbError, EventLogStore,
-    InMemoryStore, RbacStore, SearchStore, SessionRecord, SqliteStore, WorkspaceMemberInfo,
-    WorkspaceStore,
+    InMemoryStore, RbacStore, SearchStore, SessionRecord, SqliteStore, WorkspaceInvite,
+    WorkspaceMemberInfo, WorkspaceStore,
 };
 use nyar_pipeline::{DefaultTriageHook, Pipeline, TriageHook};
 use nyar_protocol::{
@@ -476,6 +477,23 @@ pub fn router(services: ServerServices) -> Router {
             get(list_workspace_members).post(add_workspace_member),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/members/{user_id}",
+            axum::routing::delete(remove_workspace_member),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/invites",
+            post(create_workspace_invite),
+        )
+        .route("/v1/invites/{code}/accept", post(accept_workspace_invite))
+        .route(
+            "/v1/workspaces/{workspace_id}/read-cursors",
+            get(list_read_cursors),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/channels/{channel_id}/read-cursor",
+            put(upsert_read_cursor),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/members/me/profile",
             axum::routing::patch(update_my_workspace_profile),
         )
@@ -528,6 +546,10 @@ pub fn router(services: ServerServices) -> Router {
         .route(
             "/v1/workspaces/{workspace_id}/attachments",
             get(search_attachments),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/attachments/{attachment_id}",
+            axum::routing::delete(delete_attachment),
         )
         .route(
             "/v1/workspaces/{workspace_id}/blobs/init",
@@ -2233,6 +2255,241 @@ async fn search_messages(
 }
 
 #[derive(Debug, Deserialize)]
+struct UpsertReadCursorRequest {
+    last_read_seq: u64,
+}
+
+async fn list_read_cursors(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ReadCursor>>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, None)
+        .await?;
+    let ActorRef::User { id: user_id, .. } = ctx.actor else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    state
+        .services
+        .events
+        .list_read_cursors(user_id, ws_id)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn upsert_read_cursor(
+    headers: HeaderMap,
+    Path((workspace_id, channel_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
+    Json(req): Json<UpsertReadCursorRequest>,
+) -> Result<Json<ReadCursor>, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ch_id = EntityId::from_uuid(channel_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, Some(ch_id))
+        .await?;
+    let ActorRef::User { id: user_id, .. } = ctx.actor else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let cursor = ReadCursor {
+        user_id,
+        workspace_id: ws_id,
+        channel_id: ch_id,
+        last_read_seq: req.last_read_seq,
+        updated_at: Utc::now(),
+    };
+    state
+        .services
+        .events
+        .upsert_read_cursor(cursor)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn remove_workspace_member(
+    headers: HeaderMap,
+    Path((workspace_id, user_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let target_user = EntityId::from_uuid(user_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::MANAGE_ROLES, None)
+        .await?;
+    if let ActorRef::User { id: caller_id, .. } = ctx.actor
+        && caller_id == target_user
+        && state.services.rbac.count_members(ws_id).await.unwrap_or(0) <= 1
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let removed = state
+        .services
+        .rbac
+        .remove_member(ws_id, target_user)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CreateWorkspaceInviteRequest {
+    #[serde(default)]
+    max_uses: Option<u32>,
+    #[serde(default)]
+    expires_in_hours: Option<i64>,
+}
+
+async fn create_workspace_invite(
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    State(state): State<AppState>,
+    Json(req): Json<CreateWorkspaceInviteRequest>,
+) -> Result<(StatusCode, Json<WorkspaceInvite>), StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let ctx = state
+        .authorize(&headers, ws_id, Permissions::MANAGE_ROLES, None)
+        .await?;
+    let now = Utc::now();
+    let expires_at = req
+        .expires_in_hours
+        .filter(|&h| h > 0)
+        .map(|h| now + Duration::hours(h));
+    let invite = WorkspaceInvite {
+        code: nyar_crypto::generate_prefixed_token("nyar_inv_"),
+        workspace_id: ws_id,
+        created_by: ctx.actor.actor_key(),
+        max_uses: req.max_uses,
+        uses: 0,
+        expires_at,
+        created_at: now,
+    };
+    let saved = state
+        .services
+        .rbac
+        .create_workspace_invite(invite)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AcceptInviteResponse {
+    workspace_id: EntityId,
+}
+
+async fn accept_workspace_invite(
+    headers: HeaderMap,
+    Path(code): Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<AcceptInviteResponse>, StatusCode> {
+    let ctx = state
+        .services
+        .auth
+        .authenticate(&headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let ActorRef::User { id: user_id, .. } = ctx.actor else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let Some(invite) = state
+        .services
+        .rbac
+        .consume_workspace_invite(&code, Utc::now())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    let (_, member_role) = state
+        .services
+        .rbac
+        .ensure_default_roles(invite.workspace_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = state
+        .services
+        .rbac
+        .ensure_member(invite.workspace_id, user_id)
+        .await;
+    let _ = state
+        .services
+        .rbac
+        .assign_role(invite.workspace_id, user_id, member_role.id)
+        .await;
+
+    Ok(Json(AcceptInviteResponse {
+        workspace_id: invite.workspace_id,
+    }))
+}
+
+async fn delete_attachment(
+    headers: HeaderMap,
+    Path((workspace_id, attachment_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let att_id = EntityId::from_uuid(attachment_id);
+    let ctx = state
+        .services
+        .auth
+        .authenticate(&headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let Some(att) = state
+        .services
+        .attachments
+        .get_attachment(ws_id, att_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    let is_uploader = att.uploader_key == ctx.actor.actor_key();
+    let can_manage = state
+        .services
+        .authorizer
+        .authorize(&ctx, ws_id, Permissions::ADMIN, att.channel_id)
+        .await;
+    if !is_uploader && !can_manage {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let Some(deleted) = state
+        .services
+        .attachments
+        .delete_attachment(ws_id, att_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    // GC physical blob bytes if no other live attachment in this workspace references the same sha256.
+    let still_referenced = state
+        .services
+        .attachments
+        .find_ready_attachment_by_sha256(ws_id, &deleted.sha256)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .is_some();
+    if !still_referenced {
+        let _ = state.services.blobs.delete(ws_id, &deleted.sha256).await;
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
 struct AttachmentSearchQuery {
     #[serde(default)]
     q: String,
@@ -2568,6 +2825,11 @@ pub async fn serve_with_graceful_shutdown(
     services: ServerServices,
 ) -> std::io::Result<()> {
     let drain_services = services.clone();
+    let _gc_handle = gc::spawn_maintenance_loop(
+        services.clone(),
+        gc::MaintenanceConfig::from_env(),
+        services.shutdown_rx.clone(),
+    );
     let app = router(services);
     axum::serve(
         listener,
@@ -4505,5 +4767,220 @@ mod tests {
             "expected idle WebSocket to be reaped by server"
         );
         drop(ws);
+    }
+
+    #[tokio::test]
+    async fn self_hosted_admin_invites_read_cursors_attachment_gc_and_maintenance() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        let ws_id = store.ensure_default_workspace().await.unwrap();
+        let ch_id = store.list_channels(ws_id).await.unwrap()[0].id;
+        let services = ServerServices::from_store(store.clone())
+            .with_auth(Arc::new(DbAuthProvider::new(store.clone())))
+            .with_authorizer(Arc::new(DbAuthorizer::new(store.clone())));
+        let svc_handle = services.clone();
+        let app = router(services);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+
+        // Register owner (first user) and bob (second user)
+        let owner_resp: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "owner",
+                "password": "StrongPassword123!",
+                "display_name": "Owner",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let bob_resp: AuthTokenResponse = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&serde_json::json!({
+                "handle": "bob",
+                "password": "StrongPassword123!",
+                "display_name": "Bob",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Owner creates a second workspace + 1-use invite; Bob accepts it
+        let ws2: Workspace = http
+            .post(format!("http://{addr}/v1/workspaces"))
+            .bearer_auth(&owner_resp.access_token)
+            .json(&CreateWorkspaceRequest {
+                slug: "ops-team".into(),
+                name: "Ops Team".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let invite: WorkspaceInvite = http
+            .post(format!("http://{addr}/v1/workspaces/{}/invites", ws2.id))
+            .bearer_auth(&owner_resp.access_token)
+            .json(&serde_json::json!({ "max_uses": 1, "expires_in_hours": 24 }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let accepted: AcceptInviteResponse = http
+            .post(format!("http://{addr}/v1/invites/{}/accept", invite.code))
+            .bearer_auth(&bob_resp.access_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(accepted.workspace_id, ws2.id);
+
+        // Second use of single-use invite must return 404
+        let reused = http
+            .post(format!("http://{addr}/v1/invites/{}/accept", invite.code))
+            .bearer_auth(&bob_resp.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reused.status(), StatusCode::NOT_FOUND);
+
+        // Read cursor upsert + list
+        let cursor: ReadCursor = http
+            .put(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/channels/{ch_id}/read-cursor"
+            ))
+            .bearer_auth(&owner_resp.access_token)
+            .json(&serde_json::json!({ "last_read_seq": 42 }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cursor.last_read_seq, 42);
+
+        let cursors: Vec<ReadCursor> = http
+            .get(format!("http://{addr}/v1/workspaces/{ws_id}/read-cursors"))
+            .bearer_auth(&owner_resp.access_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cursors.len(), 1);
+        assert_eq!(cursors[0].last_read_seq, 42);
+
+        // Upload + delete attachment -> physical blob must be GC'd
+        let data = b"ephemeral-report".to_vec();
+        let sha = nyar_crypto::sha256_hex(&data);
+        let init: InitUploadResponse = http
+            .post(format!("http://{addr}/v1/workspaces/{ws_id}/blobs/init"))
+            .bearer_auth(&owner_resp.access_token)
+            .json(&InitUploadRequest {
+                filename: "ephemeral.txt".into(),
+                mime_type: "text/plain".into(),
+                size_bytes: data.len() as u64,
+                sha256: sha.clone(),
+                channel_id: Some(ch_id),
+                encrypted: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        http.put(format!("http://{addr}{}", init.upload_url.unwrap()))
+            .bearer_auth(&owner_resp.access_token)
+            .body(data)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        http.post(format!(
+            "http://{addr}/v1/workspaces/{ws_id}/blobs/{}/complete",
+            init.attachment.id
+        ))
+        .bearer_auth(&owner_resp.access_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+        let del_resp = http
+            .delete(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/attachments/{}",
+                init.attachment.id
+            ))
+            .bearer_auth(&owner_resp.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+        // Blob must now return 404 after GC
+        let gone = http
+            .get(format!("http://{addr}/v1/workspaces/{ws_id}/blobs/{sha}"))
+            .bearer_auth(&owner_resp.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+        // Owner kicks Bob from ws2
+        let kick = http
+            .delete(format!(
+                "http://{addr}/v1/workspaces/{}/members/{}",
+                ws2.id, bob_resp.user.id
+            ))
+            .bearer_auth(&owner_resp.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(kick.status(), StatusCode::NO_CONTENT);
+
+        // Maintenance GC pass succeeds cleanly
+        let report = gc::run_maintenance_once(&svc_handle, &gc::MaintenanceConfig::default())
+            .await
+            .expect("local lock acquired");
+        assert_eq!(report.pruned_tmp_blobs, 0);
     }
 }

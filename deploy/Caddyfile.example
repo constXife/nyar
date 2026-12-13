@@ -1,0 +1,7 @@
+chat.example.com {
+    encode zstd gzip
+
+    # Reverse proxy HTTP API and WebSocket Gateway (/v1/gateway).
+    # Caddy automatically forwards X-Forwarded-For and handles WebSocket upgrades.
+    reverse_proxy 127.0.0.1:8080
+}

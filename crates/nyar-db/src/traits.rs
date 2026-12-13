@@ -149,6 +149,9 @@ pub trait EventLogStore: Send + Sync {
         user_id: EntityId,
         workspace_id: EntityId,
     ) -> Result<Vec<ReadCursor>, DbError>;
+
+    /// Removes `workspace_events` older than `cutoff` (retention GC).
+    async fn prune_workspace_events_before(&self, cutoff: DateTime<Utc>) -> Result<u64, DbError>;
 }
 
 #[async_trait]
@@ -255,6 +258,9 @@ pub trait AuthStore: Send + Sync {
         workspace_id: EntityId,
         token_id: EntityId,
     ) -> Result<(), DbError>;
+
+    /// Removes expired or revoked sessions older than `cutoff` (retention GC).
+    async fn prune_expired_sessions(&self, cutoff: DateTime<Utc>) -> Result<u64, DbError>;
 }
 
 pub use nyar_core::WorkspaceMemberInfo;
@@ -293,6 +299,28 @@ pub trait AttachmentStore: Send + Sync {
         allowed_channels: Option<&[EntityId]>,
         limit: usize,
     ) -> Result<Vec<Attachment>, DbError>;
+
+    /// Marks an attachment as deleted and returns the previous record if it existed.
+    async fn delete_attachment(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+    ) -> Result<Option<Attachment>, DbError>;
+
+    /// Removes stale `pending` attachment records older than `cutoff`.
+    async fn prune_stale_pending_attachments(&self, cutoff: DateTime<Utc>) -> Result<u64, DbError>;
+}
+
+/// Shareable invite code for joining a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceInvite {
+    pub code: String,
+    pub workspace_id: EntityId,
+    pub created_by: String,
+    pub max_uses: Option<u32>,
+    pub uses: u32,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[async_trait]
@@ -352,4 +380,23 @@ pub trait RbacStore: Send + Sync {
         nickname: Option<Option<String>>,
         avatar_blob_sha256: Option<Option<String>>,
     ) -> Result<WorkspaceMemberInfo, DbError>;
+
+    /// Removes a user's membership and role assignments from a workspace.
+    async fn remove_member(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+    ) -> Result<bool, DbError>;
+
+    async fn create_workspace_invite(
+        &self,
+        invite: WorkspaceInvite,
+    ) -> Result<WorkspaceInvite, DbError>;
+
+    /// Validates and atomically increments usage count of an invite code.
+    async fn consume_workspace_invite(
+        &self,
+        code: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<WorkspaceInvite>, DbError>;
 }

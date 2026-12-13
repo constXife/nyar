@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nyar_core::{
     ActorRef, Attachment, AttachmentStatus, CardMetric, CardPhase, CardStatus, Channel,
     ChannelKind, ChannelOverride, EntityId, LiveCard, Message, MessageContent, Permissions,
@@ -14,7 +14,8 @@ use tokio::sync::RwLock;
 
 use crate::traits::{
     AppTokenRecord, AttachmentStore, AuthStore, CardStore, ChatStore, DbError, EventLogStore,
-    RbacStore, ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
+    RbacStore, ReactionRecord, SearchStore, SessionRecord, WorkspaceInvite, WorkspaceMemberInfo,
+    WorkspaceStore,
 };
 
 type MessageMap = HashMap<(EntityId, EntityId), Vec<Message>>;
@@ -53,6 +54,7 @@ pub struct InMemoryStore {
     channel_overrides: Arc<RwLock<OverrideMap>>,
     reactions: Arc<RwLock<ReactionMap>>,
     attachments: Arc<RwLock<HashMap<(EntityId, EntityId), Attachment>>>,
+    invites: Arc<RwLock<HashMap<String, WorkspaceInvite>>>,
 }
 
 impl Default for InMemoryStore {
@@ -91,6 +93,7 @@ impl Default for InMemoryStore {
             channel_overrides: Arc::new(RwLock::new(HashMap::new())),
             reactions: Arc::new(RwLock::new(HashMap::new())),
             attachments: Arc::new(RwLock::new(HashMap::new())),
+            invites: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -340,6 +343,7 @@ impl InMemoryStore {
             channel_overrides: Arc::new(RwLock::new(HashMap::new())),
             reactions: Arc::new(RwLock::new(HashMap::new())),
             attachments: Arc::new(RwLock::new(HashMap::new())),
+            invites: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -727,6 +731,17 @@ impl EventLogStore for InMemoryStore {
             .cloned()
             .collect())
     }
+
+    async fn prune_workspace_events_before(&self, cutoff: DateTime<Utc>) -> Result<u64, DbError> {
+        let mut guard = self.events.write().await;
+        let mut removed = 0u64;
+        for list in guard.values_mut() {
+            let before = list.len();
+            list.retain(|e| e.created_at >= cutoff);
+            removed += (before - list.len()) as u64;
+        }
+        Ok(removed)
+    }
 }
 
 #[async_trait]
@@ -1031,6 +1046,17 @@ impl AuthStore for InMemoryStore {
         }
         Ok(())
     }
+
+    async fn prune_expired_sessions(&self, cutoff: DateTime<Utc>) -> Result<u64, DbError> {
+        let mut guard = self.sessions.write().await;
+        let before = guard.len();
+        guard.retain(|_, s| {
+            let expired_old = s.expires_at < cutoff;
+            let revoked_old = s.revoked_at.is_some_and(|r| r < cutoff);
+            !(expired_old || revoked_old)
+        });
+        Ok((before - guard.len()) as u64)
+    }
 }
 
 #[async_trait]
@@ -1246,6 +1272,54 @@ impl RbacStore for InMemoryStore {
             .find(|m| m.user_id == user_id)
             .ok_or_else(|| DbError::NotFound(format!("workspace member {user_id}")))
     }
+
+    async fn remove_member(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+    ) -> Result<bool, DbError> {
+        self.member_roles
+            .write()
+            .await
+            .remove(&(workspace_id, user_id));
+        let removed = self
+            .members
+            .write()
+            .await
+            .remove(&(workspace_id, user_id))
+            .is_some();
+        Ok(removed)
+    }
+
+    async fn create_workspace_invite(
+        &self,
+        invite: WorkspaceInvite,
+    ) -> Result<WorkspaceInvite, DbError> {
+        self.invites
+            .write()
+            .await
+            .insert(invite.code.clone(), invite.clone());
+        Ok(invite)
+    }
+
+    async fn consume_workspace_invite(
+        &self,
+        code: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<WorkspaceInvite>, DbError> {
+        let mut guard = self.invites.write().await;
+        let Some(inv) = guard.get_mut(code) else {
+            return Ok(None);
+        };
+        if inv.expires_at.is_some_and(|exp| exp <= now) {
+            return Ok(None);
+        }
+        if inv.max_uses.is_some_and(|max| inv.uses >= max) {
+            return Ok(None);
+        }
+        inv.uses += 1;
+        Ok(Some(inv.clone()))
+    }
 }
 
 #[async_trait]
@@ -1330,5 +1404,28 @@ impl AttachmentStore for InMemoryStore {
         items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         items.truncate(limit.clamp(1, 200));
         Ok(items)
+    }
+
+    async fn delete_attachment(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+    ) -> Result<Option<Attachment>, DbError> {
+        let mut guard = self.attachments.write().await;
+        let Some(att) = guard.get_mut(&(workspace_id, attachment_id)) else {
+            return Ok(None);
+        };
+        if att.status == AttachmentStatus::Deleted {
+            return Ok(None);
+        }
+        att.status = AttachmentStatus::Deleted;
+        Ok(Some(att.clone()))
+    }
+
+    async fn prune_stale_pending_attachments(&self, cutoff: DateTime<Utc>) -> Result<u64, DbError> {
+        let mut guard = self.attachments.write().await;
+        let before = guard.len();
+        guard.retain(|_, a| !(a.status == AttachmentStatus::Pending && a.created_at < cutoff));
+        Ok((before - guard.len()) as u64)
     }
 }

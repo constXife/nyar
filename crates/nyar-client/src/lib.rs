@@ -611,6 +611,39 @@ impl NyarClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn list_read_cursors(
+        &self,
+        workspace_id: EntityId,
+    ) -> Result<Vec<nyar_core::ReadCursor>, ClientError> {
+        let resp = self
+            .auth(self.http.get(format!(
+                "{}/v1/workspaces/{workspace_id}/read-cursors",
+                self.base_url
+            )))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn mark_channel_read(
+        &self,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        last_read_seq: u64,
+    ) -> Result<nyar_core::ReadCursor, ClientError> {
+        let resp = self
+            .auth(self.http.put(format!(
+                "{}/v1/workspaces/{workspace_id}/channels/{channel_id}/read-cursor",
+                self.base_url
+            )))
+            .json(&serde_json::json!({ "last_read_seq": last_read_seq }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn download_blob(
         &self,
         workspace_id: EntityId,

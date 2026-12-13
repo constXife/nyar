@@ -14,7 +14,8 @@ use sqlx::{Row, SqlitePool};
 
 use crate::traits::{
     AppTokenRecord, AttachmentStore, AuthStore, CardStore, ChatStore, DbError, EventLogStore,
-    RbacStore, ReactionRecord, SearchStore, SessionRecord, WorkspaceMemberInfo, WorkspaceStore,
+    RbacStore, ReactionRecord, SearchStore, SessionRecord, WorkspaceInvite, WorkspaceMemberInfo,
+    WorkspaceStore,
 };
 
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
@@ -985,6 +986,15 @@ impl EventLogStore for SqliteStore {
             })
             .collect()
     }
+
+    async fn prune_workspace_events_before(&self, cutoff: DateTime<Utc>) -> Result<u64, DbError> {
+        let res = sqlx::query("DELETE FROM workspace_events WHERE created_at < ?1")
+            .bind(cutoff.to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(res.rows_affected())
+    }
 }
 
 #[async_trait]
@@ -1587,6 +1597,18 @@ impl AuthStore for SqliteStore {
             .map_err(map_sqlx)?;
         Ok(())
     }
+
+    async fn prune_expired_sessions(&self, cutoff: DateTime<Utc>) -> Result<u64, DbError> {
+        let res = sqlx::query(
+            "DELETE FROM sessions
+             WHERE expires_at < ?1 OR (revoked_at IS NOT NULL AND revoked_at < ?1)",
+        )
+        .bind(cutoff.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(res.rows_affected())
+    }
 }
 
 #[async_trait]
@@ -1912,6 +1934,102 @@ impl RbacStore for SqliteStore {
             .find(|m| m.user_id == user_id)
             .ok_or_else(|| DbError::NotFound(format!("workspace member {user_id}")))
     }
+
+    async fn remove_member(
+        &self,
+        workspace_id: EntityId,
+        user_id: EntityId,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        sqlx::query("DELETE FROM member_roles WHERE workspace_id = ?1 AND user_id = ?2")
+            .bind(workspace_id.to_string())
+            .bind(user_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        let res =
+            sqlx::query("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2")
+                .bind(workspace_id.to_string())
+                .bind(user_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn create_workspace_invite(
+        &self,
+        invite: WorkspaceInvite,
+    ) -> Result<WorkspaceInvite, DbError> {
+        sqlx::query(
+            "INSERT INTO workspace_invites (code, workspace_id, created_by, max_uses, uses, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .bind(&invite.code)
+        .bind(invite.workspace_id.to_string())
+        .bind(&invite.created_by)
+        .bind(invite.max_uses.map(i64::from))
+        .bind(i64::from(invite.uses))
+        .bind(invite.expires_at.map(|d| d.to_rfc3339()))
+        .bind(invite.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(invite)
+    }
+
+    async fn consume_workspace_invite(
+        &self,
+        code: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<WorkspaceInvite>, DbError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let row = sqlx::query(
+            "SELECT code, workspace_id, created_by, max_uses, uses, expires_at, created_at
+             FROM workspace_invites WHERE code = ?1",
+        )
+        .bind(code)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let ws_str: String = row.try_get("workspace_id").map_err(map_sqlx)?;
+        let max_uses: Option<i64> = row.try_get("max_uses").map_err(map_sqlx)?;
+        let uses: i64 = row.try_get("uses").map_err(map_sqlx)?;
+        let exp_str: Option<String> = row.try_get("expires_at").map_err(map_sqlx)?;
+        let created_str: String = row.try_get("created_at").map_err(map_sqlx)?;
+
+        let expires_at = exp_str.as_deref().map(parse_dt).transpose()?;
+        if expires_at.is_some_and(|e| e <= now) {
+            return Ok(None);
+        }
+        if max_uses.is_some_and(|m| uses >= m) {
+            return Ok(None);
+        }
+
+        let new_uses = uses + 1;
+        sqlx::query("UPDATE workspace_invites SET uses = ?1 WHERE code = ?2")
+            .bind(new_uses)
+            .bind(code)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+
+        Ok(Some(WorkspaceInvite {
+            code: row.try_get("code").map_err(map_sqlx)?,
+            workspace_id: parse_id(&ws_str)?,
+            created_by: row.try_get("created_by").map_err(map_sqlx)?,
+            max_uses: max_uses.and_then(|v| u32::try_from(v).ok()),
+            uses: u32::try_from(new_uses).unwrap_or(0),
+            expires_at,
+            created_at: parse_dt(&created_str)?,
+        }))
+    }
 }
 
 fn parse_attachment_row(row: &sqlx::sqlite::SqliteRow) -> Result<Attachment, DbError> {
@@ -2063,5 +2181,40 @@ impl AttachmentStore for SqliteStore {
             }
         }
         Ok(out)
+    }
+
+    async fn delete_attachment(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+    ) -> Result<Option<Attachment>, DbError> {
+        let Some(existing) = self.get_attachment(workspace_id, attachment_id).await? else {
+            return Ok(None);
+        };
+        if existing.status == AttachmentStatus::Deleted {
+            return Ok(None);
+        }
+        sqlx::query(
+            "UPDATE attachments SET status = 'deleted'
+             WHERE workspace_id = ?1 AND id = ?2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(attachment_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let mut deleted = existing;
+        deleted.status = AttachmentStatus::Deleted;
+        Ok(Some(deleted))
+    }
+
+    async fn prune_stale_pending_attachments(&self, cutoff: DateTime<Utc>) -> Result<u64, DbError> {
+        let res =
+            sqlx::query("DELETE FROM attachments WHERE status = 'pending' AND created_at < ?1")
+                .bind(cutoff.to_rfc3339())
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx)?;
+        Ok(res.rows_affected())
     }
 }
