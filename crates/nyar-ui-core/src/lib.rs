@@ -46,7 +46,10 @@ impl AppState {
 
     pub fn set_channels(&mut self, channels: Vec<Channel>) {
         self.channels = channels;
-        if self.active_channel_id.is_none() {
+        let still_present = self
+            .active_channel_id
+            .is_some_and(|id| self.channels.iter().any(|c| c.id == id));
+        if !still_present {
             self.active_channel_id = self.channels.first().map(|c| c.id);
         }
     }

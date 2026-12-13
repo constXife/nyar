@@ -14,15 +14,27 @@ use crate::widgets::{
     quick_emoji_btn, render_avatar, to_color, tone_pill,
 };
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MessageRowState {
+    pub reply_count: usize,
+    pub is_hovered: bool,
+    pub is_highlighted: bool,
+    pub menu_anchor: Option<MenuAnchor>,
+}
+
 pub fn view_message_row<'a>(
     msg: &'a ChatMessage,
-    reply_count: usize,
-    is_hovered: bool,
-    menu_anchor: Option<MenuAnchor>,
+    row_state: MessageRowState,
     reactions: &'a [(String, u32, bool)],
     members: &'a [WorkspaceMemberInfo],
     avatar_cache: &'a HashMap<String, widget::image::Handle>,
 ) -> Element<'a, Message> {
+    let MessageRowState {
+        reply_count,
+        is_hovered,
+        is_highlighted,
+        menu_anchor,
+    } = row_state;
     let is_menu_open = menu_anchor.is_some();
     let author_handle = msg.author.display_name().to_string();
     let member = members
@@ -47,10 +59,10 @@ pub fn view_message_row<'a>(
         .to_string();
 
     let avatar_box = render_avatar(
-        36.0,
+        32.0,
         TOKENS.radius_md,
         initial,
-        15.0,
+        14.0,
         avatar_handle,
         Tone::Brand,
     );
@@ -133,14 +145,14 @@ pub fn view_message_row<'a>(
     // Constant height prevents any vertical jump when hover toolbar appears.
     let header_slot = widget::container(header_row)
         .width(Length::Fill)
-        .height(Length::Fixed(34.0))
+        .height(Length::Fixed(24.0))
         .align_y(Alignment::Center);
 
     let mut content = widget::column::with_capacity(5)
-        .spacing(3)
+        .spacing(2)
         .width(Length::Fill)
         .push(header_slot)
-        .push(widget::text::body(body_text.clone()).size(16));
+        .push(widget::text::body(body_text.clone()).size(15));
 
     if !reactions.is_empty() || reply_count > 0 {
         let mut meta_items: Vec<Element<'a, Message>> = reactions
@@ -187,21 +199,35 @@ pub fn view_message_row<'a>(
     }
 
     let row = widget::row::with_children(vec![avatar.into(), content.into()])
-        .spacing(14)
+        .spacing(12)
         .align_y(Alignment::Start);
 
     let boxed = widget::container(row)
         .width(Length::Fill)
-        .padding([14, 22])
+        .padding([7, 22])
         .style(move |theme: &cosmic::Theme| {
-            let bg = if is_hovered || is_menu_open {
-                alpha(Color::from(theme.cosmic().on_bg_color()), 0.045)
+            let ct = theme.cosmic();
+            if is_highlighted {
+                let accent = Color::from(ct.accent_color());
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(alpha(accent, 0.14))),
+                    border: cosmic::iced::Border {
+                        color: alpha(accent, 0.45),
+                        width: 1.0,
+                        radius: TOKENS.radius_sm.into(),
+                    },
+                    ..Default::default()
+                }
             } else {
-                Color::TRANSPARENT
-            };
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(bg)),
-                ..Default::default()
+                let bg = if is_hovered || is_menu_open {
+                    alpha(Color::from(ct.on_bg_color()), 0.045)
+                } else {
+                    Color::TRANSPARENT
+                };
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(bg)),
+                    ..Default::default()
+                }
             }
         });
 
@@ -226,7 +252,7 @@ fn view_message_context_menu(msg: &ChatMessage) -> Element<'_, Message> {
     let msg_id = msg.id;
     let frequent = ["👀", "🚀", "✅", "🔥", "👍"];
 
-    let mut emoji_strip = widget::row::with_capacity(frequent.len() + 2)
+    let mut emoji_strip = widget::row::with_capacity(frequent.len())
         .spacing(6)
         .align_y(Alignment::Center);
     for emoji in frequent {
@@ -238,10 +264,6 @@ fn view_message_context_menu(msg: &ChatMessage) -> Element<'_, Message> {
             },
         ));
     }
-    emoji_strip = emoji_strip.push(quick_emoji_btn(
-        "+",
-        Message::CardActionClicked("Open full reaction picker".into()),
-    ));
 
     let body_text = msg
         .content
@@ -266,33 +288,10 @@ fn view_message_context_menu(msg: &ChatMessage) -> Element<'_, Message> {
             false,
             Message::StartEditMessage {
                 id: msg_id,
-                body: body_text,
+                body: body_text.clone(),
             },
         ),
-        context_menu_item(
-            "◉",
-            "Live Card",
-            false,
-            Message::CardActionClicked("Create Live Card".into()),
-        ),
-        context_menu_item(
-            "⏰",
-            "Remind",
-            false,
-            Message::CardActionClicked("Remind (1h)".into()),
-        ),
-        context_menu_item(
-            "📌",
-            "Pin",
-            false,
-            Message::CardActionClicked("Pinned".into()),
-        ),
-        context_menu_item(
-            "📋",
-            "Copy",
-            false,
-            Message::CardActionClicked("Copied".into()),
-        ),
+        context_menu_item("⎘", "Copy text", false, Message::CopyMessageText(body_text)),
         h_hairline(),
         context_menu_item("✕", "Delete", true, Message::DeleteMessage(msg_id)),
     ])

@@ -7,14 +7,12 @@ use nyar_client::WorkspaceMemberInfo;
 use nyar_core::{CardStatus, ChannelKind};
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
-use crate::message::{
-    CenterView, MOCK_MEMBERS, Message, PresenceStatus, RailTab, RightView, WorkspaceProfile,
-};
+use crate::message::{CenterView, Message, PresenceStatus, RailTab, RightView, WorkspaceProfile};
 use crate::widgets::popup::{PopupPlacement, anchored_popup, popup_card};
 use crate::widgets::{
-    BtnKind, SVG_BELL, SVG_CHAT, SVG_CLOSE, SVG_GEAR, SVG_PLUS, SVG_PULSE, SVG_VOICE, TOKENS,
-    alpha, brand_mark, colored_caption, elevated_box, flat_hover_button_class, h_hairline,
-    muted_caption, nyar_button, render_avatar, to_color, tone_caption, tone_pill,
+    BtnKind, SVG_CHAT, SVG_CLOSE, SVG_GEAR, SVG_PLUS, TOKENS, alpha, brand_mark, colored_caption,
+    elevated_box, flat_hover_button_class, h_hairline, muted_caption, nyar_button, render_avatar,
+    to_color, tone_caption, tone_pill,
 };
 
 pub const RAIL_WIDTH: f32 = 68.0;
@@ -123,23 +121,11 @@ pub fn view_workspace_rail<'a>(
     let add_ws_btn = rail_svg_button(SVG_PLUS, false, Message::ToggleCreateWorkspace);
     ws_col = ws_col.push(add_ws_btn);
 
-    let nav_col = widget::column::with_children(vec![
-        rail_svg_button(
-            SVG_CHAT,
-            active_tab == RailTab::Channels,
-            Message::SelectRailTab(RailTab::Channels),
-        ),
-        rail_svg_button(
-            SVG_BELL,
-            active_tab == RailTab::Inbox,
-            Message::SelectRailTab(RailTab::Inbox),
-        ),
-        rail_svg_button(
-            SVG_PULSE,
-            active_tab == RailTab::LiveOps,
-            Message::SelectRailTab(RailTab::LiveOps),
-        ),
-    ])
+    let nav_col = widget::column::with_children(vec![rail_svg_button(
+        SVG_CHAT,
+        active_tab == RailTab::Channels,
+        Message::SelectRailTab(RailTab::Channels),
+    )])
     .spacing(10)
     .align_x(Alignment::Center);
 
@@ -511,15 +497,10 @@ pub fn view_sidebar<'a>(
             ChannelKind::Voice => "🔊",
         };
         let is_active = state.active_channel_id == Some(ch.id) && active_thread_key.is_none();
-        let badge = if ch.name == "ops-alerts" {
-            Some(tone_pill("3", Tone::Brand))
-        } else {
-            None
-        };
         let row = sidebar_item_row(
             &format!("{prefix}  {}", ch.name),
             is_active,
-            badge,
+            None,
             Some(Message::SelectChannel(ch.id)),
         );
 
@@ -555,28 +536,7 @@ pub fn view_sidebar<'a>(
             } else {
                 short_label
             };
-            let trailing: Option<Element<'_, Message>> = if entry.card.status == CardStatus::Failed
-            {
-                let voice_svg = widget::svg(widget::svg::Handle::from_memory(SVG_VOICE))
-                    .width(Length::Fixed(13.0))
-                    .height(Length::Fixed(13.0))
-                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|_| {
-                        cosmic::iced::widget::svg::Style {
-                            color: Some(to_color(TOKENS.success)),
-                        }
-                    })));
-                Some(
-                    widget::row::with_children(vec![
-                        voice_svg.into(),
-                        colored_caption("3", to_color(TOKENS.success)),
-                    ])
-                    .spacing(3)
-                    .align_y(Alignment::Center)
-                    .into(),
-                )
-            } else {
-                None
-            };
+            let trailing: Option<Element<'_, Message>> = None;
             let is_room_active = active_thread_key == Some(entry.card.entity_key.as_str());
             let sub = sidebar_subroom_row(
                 glyph,
@@ -619,15 +579,9 @@ pub fn view_sidebar<'a>(
         }
     }
     if dm_count == 0 {
-        if is_live_server {
-            dms_col = dms_col
-                .push(widget::container(muted_caption("No direct messages yet")).padding([2, 6]));
-        } else {
-            dms_col = dms_col
-                .push(member_row("alice", "alice", None, true, None))
-                .push(member_row("bob", "bob", None, true, None))
-                .push(member_row("ops-agent", "ops-agent", None, true, Some("BOT")));
-        }
+        let _ = is_live_server;
+        dms_col = dms_col
+            .push(widget::container(muted_caption("No direct messages yet")).padding([2, 6]));
     }
 
     let mut sidebar_items: Vec<Element<'_, Message>> = vec![
@@ -660,11 +614,14 @@ pub fn view_sidebar<'a>(
         .into()
 }
 
+pub const RIGHT_PANEL_WIDTH: f32 = 300.0;
+
 pub fn view_right_panel<'a>(
     right_view: &'a RightView,
     members: &'a [WorkspaceMemberInfo],
     invite_handle: &'a str,
     avatar_cache: &'a HashMap<String, widget::image::Handle>,
+    overlay: bool,
 ) -> Option<Element<'a, Message>> {
     let content = match right_view {
         RightView::Hidden => return None,
@@ -674,15 +631,34 @@ pub fn view_right_panel<'a>(
 
     Some(
         widget::container(content)
-            .width(Length::Fixed(300.0))
+            .width(Length::Fixed(RIGHT_PANEL_WIDTH))
             .height(Length::Fill)
             .padding([16, 14])
-            .style(
-                |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(Color::from(theme.cosmic().bg_color()))),
+            .style(move |theme: &cosmic::Theme| {
+                let ct = theme.cosmic();
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from(ct.bg_color()))),
+                    border: if overlay {
+                        Border {
+                            color: Color::from(ct.bg_divider()),
+                            width: 1.0,
+                            radius: 0.0.into(),
+                        }
+                    } else {
+                        Border::default()
+                    },
+                    shadow: if overlay {
+                        cosmic::iced::Shadow {
+                            color: alpha(Color::BLACK, 0.42),
+                            offset: cosmic::iced::Vector::new(-6.0, 0.0),
+                            blur_radius: 24.0,
+                        }
+                    } else {
+                        cosmic::iced::Shadow::default()
+                    },
                     ..Default::default()
-                },
-            )
+                }
+            })
             .into(),
     )
 }
@@ -715,11 +691,7 @@ fn view_members_panel<'a>(
     invite_handle: &'a str,
     avatar_cache: &'a HashMap<String, widget::image::Handle>,
 ) -> Element<'a, Message> {
-    let count_str = if members.is_empty() {
-        "5".to_string()
-    } else {
-        members.len().to_string()
-    };
+    let count_str = members.len().to_string();
 
     let mut col = widget::column::with_capacity(members.len() + 10)
         .spacing(5)
@@ -737,17 +709,7 @@ fn view_members_panel<'a>(
         .push(h_hairline());
 
     if members.is_empty() {
-        col = col
-            .push(colored_caption("ON-CALL — 1", to_color(TOKENS.danger)))
-            .push(member_row("alice", "alice", None, true, Some("@oncall")))
-            .push(widget::space::vertical().height(Length::Fixed(6.0)))
-            .push(colored_caption("ONLINE — 2", to_color(TOKENS.success)))
-            .push(member_row("bob", "bob", None, true, Some("@sre")))
-            .push(member_row("ops-agent", "ops-agent", None, true, Some("BOT")))
-            .push(widget::space::vertical().height(Length::Fixed(6.0)))
-            .push(muted_caption("OFFLINE — 2"))
-            .push(member_row("charlie", "charlie", None, false, Some("@infra")))
-            .push(member_row("dave", "dave", None, false, None));
+        col = col.push(widget::container(muted_caption("No members loaded yet.")).padding([8, 4]));
     } else {
         col = col.push(muted_caption(&format!("WORKSPACE — {}", members.len())));
         for m in members {
@@ -794,37 +756,20 @@ fn view_profile_panel<'a>(
     let real_member = members
         .iter()
         .find(|m| m.handle.eq_ignore_ascii_case(username));
-    let mock = MOCK_MEMBERS.iter().find(|m| m.username == username);
 
     let handle_str = real_member
         .map(|m| m.handle.clone())
-        .or_else(|| mock.map(|m| m.username.to_string()))
         .unwrap_or_else(|| username.to_string());
     let effective_nick = real_member
         .map(|m| m.effective_handle().to_string())
         .unwrap_or_else(|| handle_str.clone());
     let full_name = real_member
         .map(|m| m.display_name.clone())
-        .or_else(|| mock.map(|m| m.full_name.to_string()))
         .unwrap_or_else(|| handle_str.clone());
     let avatar_handle = real_member
         .and_then(|m| m.avatar_blob_sha256.as_deref())
         .and_then(|sha| avatar_cache.get(sha));
-    let title = mock
-        .map(|m| m.title.to_string())
-        .unwrap_or_else(|| "Workspace member".to_string());
-    let roles: Vec<String> = real_member
-        .map(|m| m.roles.clone())
-        .or_else(|| mock.map(|m| m.roles.iter().map(|r| (*r).to_string()).collect()))
-        .unwrap_or_default();
-    let online = mock.map(|m| m.online).unwrap_or(true);
-    let status_text = mock
-        .map(|m| m.status_text.to_string())
-        .unwrap_or_else(|| "Active".to_string());
-    let timezone = mock
-        .map(|m| m.timezone.to_string())
-        .unwrap_or_else(|| "Local".to_string());
-    let is_bot = mock.map(|m| m.is_bot).unwrap_or(false);
+    let roles: Vec<String> = real_member.map(|m| m.roles.clone()).unwrap_or_default();
 
     let initial = full_name
         .chars()
@@ -842,12 +787,6 @@ fn view_profile_panel<'a>(
         Tone::Brand,
     );
 
-    let dot_color = if online {
-        to_color(TOKENS.success)
-    } else {
-        to_color(TOKENS.text_muted)
-    };
-
     let role_pills: Vec<Element<'a, Message>> = roles
         .iter()
         .map(|r| {
@@ -860,72 +799,48 @@ fn view_profile_panel<'a>(
         })
         .collect();
 
-    let actions = widget::row::with_children(vec![
-        nyar_button(
-            "Message",
-            BtnKind::Primary,
-            Message::OpenDm(handle_str.clone()),
-        ),
-        nyar_button(
-            if is_bot { "Scopes" } else { "Call" },
-            BtnKind::Subtle,
-            Message::CardActionClicked(format!("Call @{handle_str}")),
-        ),
-    ])
+    let actions = widget::row::with_children(vec![nyar_button(
+        "Message",
+        BtnKind::Primary,
+        Message::OpenDm(handle_str.clone()),
+    )])
     .spacing(8);
 
-    widget::column::with_children(vec![
-        widget::row::with_children(vec![
-            nyar_button("← Members", BtnKind::Subtle, Message::BackToMembers),
-            widget::space::horizontal().into(),
-            close_panel_btn(),
-        ])
-        .align_y(Alignment::Center)
-        .into(),
-        h_hairline(),
-        widget::row::with_children(vec![
-            big_avatar,
-            widget::column::with_children(vec![
-                widget::text::title4(full_name).into(),
-                muted_caption(&if effective_nick != handle_str {
-                    format!("@{effective_nick} · @{handle_str}")
-                } else {
-                    format!("@{handle_str}")
-                }),
-            ])
-            .spacing(2)
-            .into(),
-        ])
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into(),
-        widget::text::body(title).into(),
-        widget::row::with_children(role_pills).spacing(6).into(),
-        h_hairline(),
-        widget::column::with_children(vec![
-            muted_caption("STATUS"),
+    let mut col = widget::column::with_capacity(8)
+        .spacing(10)
+        .height(Length::Fill)
+        .push(
             widget::row::with_children(vec![
-                colored_caption("●", dot_color),
-                widget::text::body(status_text).into(),
+                nyar_button("← Members", BtnKind::Subtle, Message::BackToMembers),
+                widget::space::horizontal().into(),
+                close_panel_btn(),
             ])
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
-        ])
-        .spacing(4)
-        .into(),
-        widget::column::with_children(vec![
-            muted_caption("LOCAL TIME"),
-            widget::text::body(timezone).into(),
-        ])
-        .spacing(4)
-        .into(),
-        widget::space::vertical().into(),
-        actions.into(),
-    ])
-    .spacing(10)
-    .height(Length::Fill)
-    .into()
+            .align_y(Alignment::Center),
+        )
+        .push(h_hairline())
+        .push(
+            widget::row::with_children(vec![
+                big_avatar,
+                widget::column::with_children(vec![
+                    widget::text::title4(full_name).into(),
+                    muted_caption(&if effective_nick != handle_str {
+                        format!("@{effective_nick} · @{handle_str}")
+                    } else {
+                        format!("@{handle_str}")
+                    }),
+                ])
+                .spacing(2)
+                .into(),
+            ])
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+
+    if !role_pills.is_empty() {
+        col = col.push(widget::row::with_children(role_pills).spacing(6));
+    }
+
+    col.push(widget::space::vertical()).push(actions).into()
 }
 
 fn sidebar_item_row<'a>(

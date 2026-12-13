@@ -15,42 +15,47 @@ use std::time::Duration;
 
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::core::layout::Limits;
-use cosmic::iced::widget::text_editor;
+use cosmic::iced::widget::{scrollable, text_editor};
 use cosmic::iced::{
     Alignment, Background, Color, Length, Size, Subscription, keyboard, stream, window,
 };
 use cosmic::widget;
 use cosmic::{Element, executor};
 use futures_util::SinkExt;
-use nyar_client::{GatewayUpdate, NyarClient, SessionInfo, WorkspaceMemberInfo};
+use nyar_client::{ClientError, GatewayUpdate, NyarClient, SessionInfo, WorkspaceMemberInfo};
 use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
 use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent, SearchHit};
 use nyar_protocol::{
-    CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest, GatewayEvent,
-    SendMessageRequest, UpdateMemberProfileRequest,
+    CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest, ExecuteCardActionRequest,
+    GatewayEvent, SendMessageRequest, UpdateMemberProfileRequest,
 };
 use nyar_ui_core::{AppState, ConnectionState, Tone};
 
 use crate::message::{
-    AuthMode, CenterView, ComposerPopover, Flags, LoginStep, MenuAnchor, Message, RailTab,
-    RightView, ThemeMode, WorkspaceProfile, default_workspaces,
+    AuthMode, CenterView, ComposerPopover, DeleteChannelTarget, Flags, LoginStep, MenuAnchor,
+    Message, PendingMessage, PendingSendStatus, RailTab, RightView, ThemeMode, WorkspaceProfile,
+    default_workspaces,
 };
 use crate::widgets::composer::{active_mention_query, view_composer};
 use crate::widgets::live_card::{view_compact_card_chip, view_full_live_card};
 use crate::widgets::login::{LoginFormState, normalize_server_url, view_login_screen};
-use crate::widgets::message::view_message_row;
-use crate::widgets::panels::{view_right_panel, view_sidebar, view_workspace_rail};
+use crate::widgets::message::{MessageRowState, view_message_row};
+use crate::widgets::panels::{
+    RAIL_WIDTH, RIGHT_PANEL_WIDTH, view_right_panel, view_sidebar, view_workspace_rail,
+};
+use crate::widgets::popup::{PopupPlacement, anchored_popup, popup_card};
 use crate::widgets::resize::{
     SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebar_resize_handle,
 };
 use crate::widgets::{
-    BtnKind, SVG_SEND, SVG_USERS, SVG_VOICE, TOKENS, alpha, colored_caption, elevated_box,
+    BtnKind, SVG_SEND, SVG_SIDEBAR, SVG_USERS, TOKENS, alpha, colored_caption, elevated_box,
     flat_hover_button_class, h_hairline, muted_caption, nyar_button, nyar_icon_button,
     render_avatar, to_color, tone_caption, tone_pill, v_hairline,
 };
 
 const WINDOW_SIZE: Size = Size::new(1280.0, 760.0);
 const WINDOW_MIN: Size = Size::new(960.0, 600.0);
+const MIN_CENTER_DOCKED_WIDTH: f32 = 520.0;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Settings::default().size(WINDOW_SIZE).size_limits(
@@ -115,6 +120,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+struct ChannelDraft {
+    text: String,
+    attachments: Vec<(String, Option<String>)>,
+    editing_message_id: Option<EntityId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ThreadDraftKey {
+    Message(EntityId),
+    CardRoom(String),
+}
+
 struct App {
     core: Core,
     client: NyarClient,
@@ -142,14 +160,25 @@ struct App {
     active_rail_tab: RailTab,
     self_profile_menu_open: bool,
     sidebar_width: f32,
+    sidebar_collapsed: bool,
+    window_width: f32,
     in_voice: bool,
     draft_content: text_editor::Content,
     editing_message_id: Option<EntityId>,
     composer_popover: ComposerPopover,
     attachments: Vec<(String, Option<String>)>,
+    channel_drafts: HashMap<EntityId, ChannelDraft>,
+    thread_drafts: HashMap<ThreadDraftKey, String>,
+    pending_messages: Vec<PendingMessage>,
+    channel_menu_open: bool,
+    confirm_delete_channel: Option<DeleteChannelTarget>,
     search_query: String,
+    search_submitted_query: Option<String>,
     search_results: Vec<SearchHit>,
     search_loading: bool,
+    search_error: Option<String>,
+    highlighted_message_id: Option<EntityId>,
+    message_list_scroll_id: widget::Id,
     theme_mode: ThemeMode,
     active_sessions: Vec<SessionInfo>,
     sessions_loading: bool,
@@ -267,14 +296,25 @@ impl cosmic::Application for App {
                 active_rail_tab: RailTab::Channels,
                 self_profile_menu_open: flags.open_demo_profile_menu,
                 sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+                sidebar_collapsed: false,
+                window_width: WINDOW_SIZE.width,
                 in_voice: false,
                 draft_content: text_editor::Content::with_text(&flags.initial_draft),
                 editing_message_id: None,
                 composer_popover: ComposerPopover::None,
                 attachments: Vec::new(),
+                channel_drafts: HashMap::new(),
+                thread_drafts: HashMap::new(),
+                pending_messages: Vec::new(),
+                channel_menu_open: false,
+                confirm_delete_channel: None,
                 search_query: String::new(),
+                search_submitted_query: None,
                 search_results: Vec::new(),
                 search_loading: false,
+                search_error: None,
+                highlighted_message_id: None,
+                message_list_scroll_id: widget::Id::new("channel-message-list"),
                 theme_mode: ThemeMode::System,
                 active_sessions: Vec::new(),
                 sessions_loading: false,
@@ -590,12 +630,17 @@ impl cosmic::Application for App {
                 cards,
                 members,
             } => {
+                self.save_active_channel_draft();
+                self.save_active_thread_draft();
                 self.last_error = None;
+                self.channel_menu_open = false;
+                self.confirm_delete_channel = None;
                 self.workspace_members = members;
                 self.reactions_by_message.clear();
                 self.center_view = CenterView::Channel;
                 self.state.set_channels(channels);
                 self.state.set_cards(cards);
+                self.load_active_channel_draft();
                 self.sync_active_workspace_profile_from_members();
                 self.sync_profile_editor_from_active_workspace();
                 self.gateway_gen = self.gateway_gen.wrapping_add(1);
@@ -685,8 +730,7 @@ impl cosmic::Application for App {
                 if !self.state.channels.iter().any(|c| c.id == ch_id) {
                     self.state.channels.push(ch);
                 }
-                self.state.select_channel(ch_id);
-                self.center_view = CenterView::Channel;
+                self.switch_to_channel(ch_id);
                 return self.fetch_messages_task(ch_id);
             }
             Message::DmOpened(Err(err)) => {
@@ -716,15 +760,24 @@ impl cosmic::Application for App {
                     self.hovered_message_id = Some(first.id);
                 }
                 self.state.set_messages(channel_id, messages);
+                let scroll_task = if self.state.active_channel_id == Some(channel_id) {
+                    self.scroll_to_highlighted_message_task()
+                } else {
+                    Task::none()
+                };
                 if self.screenshot_path.is_some() && !self.screenshot_requested {
                     self.screenshot_requested = true;
-                    return Task::perform(
-                        async {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                        },
-                        |()| cosmic::Action::App(Message::CaptureScreenshot),
-                    );
+                    return Task::batch(vec![
+                        scroll_task,
+                        Task::perform(
+                            async {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            },
+                            |()| cosmic::Action::App(Message::CaptureScreenshot),
+                        ),
+                    ]);
                 }
+                return scroll_task;
             }
             Message::ReactionsLoaded { reactions } => {
                 let msg_ids: Vec<EntityId> =
@@ -794,8 +847,7 @@ impl cosmic::Application for App {
             Message::ChannelCreated(Ok(ch)) => {
                 let ch_id = ch.id;
                 self.state.channels.push(ch);
-                self.state.select_channel(ch_id);
-                self.center_view = CenterView::Channel;
+                self.switch_to_channel(ch_id);
                 return self.fetch_messages_task(ch_id);
             }
             Message::ChannelCreated(Err(err)) => {
@@ -861,14 +913,14 @@ impl cosmic::Application for App {
                 self.last_error = Some(format!("Failed to create workspace: {err}"));
             }
             Message::SelectChannel(channel_id) => {
-                self.state.select_channel(channel_id);
+                self.highlighted_message_id = None;
+                self.switch_to_channel(channel_id);
                 if let Some(ref cache) = self.local_cache
                     && let Ok(cached) = cache.list_messages(channel_id, 100)
                     && !cached.is_empty()
                 {
                     self.state.set_messages(channel_id, cached);
                 }
-                self.center_view = CenterView::Channel;
                 self.context_menu = None;
                 self.toast = None;
                 return self.fetch_messages_task(channel_id);
@@ -878,24 +930,34 @@ impl cosmic::Application for App {
                 entity_key,
                 title,
             } => {
-                self.state.select_channel(channel_id);
+                self.save_active_thread_draft();
+                if self.state.active_channel_id != Some(channel_id) {
+                    self.save_active_channel_draft();
+                    self.state.select_channel(channel_id);
+                    self.load_active_channel_draft();
+                }
+                self.channel_menu_open = false;
+                let draft_key = ThreadDraftKey::CardRoom(entity_key.clone());
                 self.center_view = CenterView::Thread {
                     thread_id: None,
                     title,
                     entity_key: Some(entity_key),
                 };
+                self.load_thread_draft(&draft_key);
                 self.context_menu = None;
                 self.toast = None;
                 return self.fetch_messages_task(channel_id);
             }
             Message::OpenMessageThread { thread_id, title } => {
+                self.save_active_thread_draft();
                 self.context_menu = None;
-                self.thread_draft.clear();
+                self.channel_menu_open = false;
                 self.center_view = CenterView::Thread {
                     thread_id: Some(thread_id),
                     title,
                     entity_key: None,
                 };
+                self.load_thread_draft(&ThreadDraftKey::Message(thread_id));
             }
             Message::SendThreadReply => {
                 let body = self.thread_draft.trim().to_string();
@@ -916,41 +978,41 @@ impl cosmic::Application for App {
                 let workspace_id = ch.workspace_id;
                 let channel_id = ch.id;
                 self.thread_draft.clear();
-                let client = self.client.clone();
-                let author = self.state.username.clone();
-                return Task::perform(
-                    async move {
-                        client
-                            .send_message(
-                                workspace_id,
-                                channel_id,
-                                SendMessageRequest {
-                                    author: ActorRef::ephemeral_user(author),
-                                    content: MessageContent::plaintext(body),
-                                    thread_id: Some(tid),
-                                    client_nonce: Some(EntityId::now().to_string()),
-                                },
-                            )
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    },
-                    |res| cosmic::Action::App(Message::SendFinished(res)),
+                self.thread_drafts.remove(&ThreadDraftKey::Message(tid));
+                let local_id = EntityId::now();
+                self.pending_messages.push(PendingMessage {
+                    local_id,
+                    workspace_id,
+                    channel_id,
+                    thread_id: Some(tid),
+                    body: body.clone(),
+                    status: PendingSendStatus::Sending,
+                });
+                return self.send_pending_message_task(
+                    local_id,
+                    workspace_id,
+                    channel_id,
+                    Some(tid),
+                    body,
                 );
             }
             Message::ToggleSearch => {
                 if self.show_login {
                     return Task::none();
                 }
+                self.channel_menu_open = false;
                 if self.center_view == CenterView::Search {
                     self.center_view = CenterView::Channel;
                 } else {
+                    self.save_active_thread_draft();
                     self.center_view = CenterView::Search;
                     self.context_menu = None;
                     self.composer_popover = ComposerPopover::None;
                 }
             }
             Message::OpenSettings => {
+                self.save_active_thread_draft();
+                self.channel_menu_open = false;
                 self.center_view = CenterView::Settings;
                 self.self_profile_menu_open = false;
                 self.context_menu = None;
@@ -1124,11 +1186,20 @@ impl cosmic::Application for App {
             }
             Message::SearchQueryChanged(q) => {
                 self.search_query = q;
+                if self.search_submitted_query.as_deref() != Some(self.search_query.trim()) {
+                    self.search_results.clear();
+                    self.search_submitted_query = None;
+                    self.search_error = None;
+                    self.search_loading = false;
+                }
             }
             Message::SubmitSearch => {
                 let q = self.search_query.trim().to_string();
                 if q.is_empty() {
                     self.search_results.clear();
+                    self.search_submitted_query = None;
+                    self.search_error = None;
+                    self.search_loading = false;
                     return Task::none();
                 }
                 let Some(ws_id) = self
@@ -1139,26 +1210,61 @@ impl cosmic::Application for App {
                     return Task::none();
                 };
                 self.search_loading = true;
+                self.search_error = None;
                 let client = self.client.clone();
+                let query_for_cb = q.clone();
                 return Task::perform(
                     async move {
                         client
                             .search_messages(ws_id, &q, 25)
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| humanize_client_error(&e))
                     },
-                    |res| cosmic::Action::App(Message::SearchResultsLoaded(res)),
+                    move |result| {
+                        cosmic::Action::App(Message::SearchResultsLoaded {
+                            query: query_for_cb.clone(),
+                            result,
+                        })
+                    },
                 );
             }
-            Message::SearchResultsLoaded(Ok(hits)) => {
+            Message::SearchResultsLoaded { query, result } => {
+                if query != self.search_query.trim() {
+                    return Task::none();
+                }
                 self.search_loading = false;
-                self.search_results = hits;
+                match result {
+                    Ok(hits) => {
+                        self.search_submitted_query = Some(query);
+                        self.search_results = hits;
+                        self.search_error = None;
+                    }
+                    Err(err) => {
+                        self.search_submitted_query = Some(query);
+                        self.search_results.clear();
+                        self.search_error = Some(err);
+                    }
+                }
             }
-            Message::SearchResultsLoaded(Err(err)) => {
-                self.search_loading = false;
-                self.last_error = Some(format!("Search failed: {err}"));
+            Message::JumpToMessage {
+                channel_id,
+                message_id,
+            } => {
+                self.switch_to_channel(channel_id);
+                self.highlighted_message_id = Some(message_id);
+                if let Some(ref cache) = self.local_cache
+                    && let Ok(cached) = cache.list_messages(channel_id, 100)
+                    && !cached.is_empty()
+                {
+                    self.state.set_messages(channel_id, cached);
+                }
+                self.context_menu = None;
+                self.toast = None;
+                let scroll_task = self.scroll_to_highlighted_message_task();
+                return Task::batch(vec![scroll_task, self.fetch_messages_task(channel_id)]);
             }
             Message::BackToChannel => {
+                self.save_active_thread_draft();
                 self.center_view = CenterView::Channel;
             }
             Message::OpenProfile(username) => {
@@ -1190,16 +1296,7 @@ impl cosmic::Application for App {
             Message::SelectRailTab(tab) => {
                 self.active_rail_tab = tab;
                 self.self_profile_menu_open = false;
-                if tab != RailTab::Channels {
-                    let name = match tab {
-                        RailTab::Channels => "Channels",
-                        RailTab::Inbox => "Inbox & Alerts",
-                        RailTab::LiveOps => "Live Ops",
-                    };
-                    self.toast = Some(format!("{name} view (mockup)"));
-                } else {
-                    self.toast = None;
-                }
+                self.toast = None;
             }
             Message::ToggleSelfProfileMenu => {
                 self.self_profile_menu_open = !self.self_profile_menu_open;
@@ -1221,13 +1318,16 @@ impl cosmic::Application for App {
             Message::ResizeSidebar(width) => {
                 self.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
             }
+            Message::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+            }
+            Message::WindowResized(width) => {
+                if width > 0.0 {
+                    self.window_width = width;
+                }
+            }
             Message::ToggleVoice => {
                 self.in_voice = !self.in_voice;
-                self.toast = Some(if self.in_voice {
-                    "Joined drop-in voice (mockup)".into()
-                } else {
-                    "Left drop-in voice".into()
-                });
             }
             Message::DraftAction(action) => {
                 self.draft_content.perform(action);
@@ -1288,6 +1388,11 @@ impl cosmic::Application for App {
                     );
                 }
             }
+            Message::CopyMessageText(text) => {
+                self.context_menu = None;
+                self.toast = Some("Copied message to clipboard.".into());
+                return cosmic::iced::clipboard::write(text);
+            }
             Message::StartEditMessage { id, body } => {
                 self.context_menu = None;
                 self.editing_message_id = Some(id);
@@ -1310,28 +1415,89 @@ impl cosmic::Application for App {
                         client
                             .delete_message(ws_id, ch_id, msg_id)
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| humanize_client_error(&e))
                     },
                     |res| cosmic::Action::App(Message::SendFinished(res)),
                 );
             }
-            Message::DeleteActiveChannel => {
-                let Some(ch) = self.state.active_channel() else {
+            Message::ToggleChannelMenu => {
+                self.channel_menu_open = !self.channel_menu_open;
+                if self.channel_menu_open {
+                    self.context_menu = None;
+                    self.composer_popover = ComposerPopover::None;
+                    self.self_profile_menu_open = false;
+                }
+            }
+            Message::CloseChannelMenu => {
+                self.channel_menu_open = false;
+            }
+            Message::RequestDeleteActiveChannel => {
+                self.channel_menu_open = false;
+                if let Some(ch) = self.state.active_channel() {
+                    self.confirm_delete_channel = Some(DeleteChannelTarget {
+                        workspace_id: ch.workspace_id,
+                        channel_id: ch.id,
+                        channel_name: ch.name.clone(),
+                    });
+                }
+            }
+            Message::CancelDeleteChannel => {
+                self.confirm_delete_channel = None;
+            }
+            Message::ConfirmDeleteChannel => {
+                let Some(target) = self.confirm_delete_channel.take() else {
                     return Task::none();
                 };
-                let ws_id = ch.workspace_id;
-                let ch_id = ch.id;
                 let client = self.client.clone();
+                let workspace_id = target.workspace_id;
+                let channel_id = target.channel_id;
+                let channel_name = target.channel_name;
                 return Task::perform(
                     async move {
                         client
-                            .delete_channel(ws_id, ch_id)
+                            .delete_channel(workspace_id, channel_id)
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| humanize_client_error(&e))
                     },
-                    |res| cosmic::Action::App(Message::SendFinished(res)),
+                    move |result| {
+                        cosmic::Action::App(Message::ChannelDeleted {
+                            workspace_id,
+                            channel_id,
+                            channel_name: channel_name.clone(),
+                            result,
+                        })
+                    },
                 );
             }
+            Message::ChannelDeleted {
+                workspace_id,
+                channel_id,
+                channel_name,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.last_error = None;
+                    let was_active = self.state.active_channel_id == Some(channel_id);
+                    self.channel_drafts.remove(&channel_id);
+                    self.pending_messages.retain(|p| p.channel_id != channel_id);
+                    self.state
+                        .apply_gateway_event(GatewayEvent::ChannelDeleted {
+                            workspace_id,
+                            channel_id,
+                        });
+                    self.toast = Some(format!("Deleted #{channel_name}."));
+                    if was_active {
+                        self.center_view = CenterView::Channel;
+                        self.load_active_channel_draft();
+                        if let Some(next_id) = self.state.active_channel_id {
+                            return self.fetch_messages_task(next_id);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.last_error = Some(format!("Failed to delete #{channel_name}: {err}"));
+                }
+            },
             Message::InsertDraftSnippet(snippet) => {
                 self.composer_popover = ComposerPopover::None;
                 let mut text = self.draft_text();
@@ -1409,20 +1575,57 @@ impl cosmic::Application for App {
             Message::AttachmentUploaded(Err(err)) => {
                 self.last_error = Some(err);
             }
-            Message::AttachDemoFile(name) => {
-                self.composer_popover = ComposerPopover::None;
-                self.attachments.push((name, None));
-            }
             Message::RemoveAttachment(idx) => {
                 if idx < self.attachments.len() {
                     self.attachments.remove(idx);
                 }
             }
-            Message::CardActionClicked(label) => {
+            Message::ExecuteCardAction {
+                workspace_id,
+                entity_key,
+                action_id,
+                label,
+                expected_version,
+            } => {
                 self.context_menu = None;
-                self.toast = Some(format!("Action triggered: {label} (mockup)"));
+                self.last_error = None;
+                let client = self.client.clone();
+                let label_for_cb = label.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .execute_card_action(
+                                workspace_id,
+                                &entity_key,
+                                ExecuteCardActionRequest {
+                                    action_id,
+                                    expected_version,
+                                    execution_id: Some(EntityId::now().to_string()),
+                                },
+                            )
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| humanize_client_error(&e))
+                    },
+                    move |result| {
+                        cosmic::Action::App(Message::CardActionFinished {
+                            label: label_for_cb.clone(),
+                            result,
+                        })
+                    },
+                );
             }
+            Message::CardActionFinished { label, result } => match result {
+                Ok(()) => {
+                    self.last_error = None;
+                    self.toast = Some(format!("Action executed: {label}"));
+                }
+                Err(err) => {
+                    self.last_error = Some(format!("Action \"{label}\" failed: {err}"));
+                }
+            },
             Message::SendMessage => {
+                self.highlighted_message_id = None;
                 let mut body = self.draft_text().trim().to_string();
                 let Some(channel) = self.state.active_channel() else {
                     return Task::none();
@@ -1451,43 +1654,165 @@ impl cosmic::Application for App {
                 let editing_id = self.editing_message_id.take();
                 self.draft_content = text_editor::Content::new();
                 self.attachments.clear();
+                self.channel_drafts.remove(&channel_id);
 
-                let client = self.client.clone();
-                let author = self.state.username.clone();
-                return Task::perform(
-                    async move {
-                        if let Some(msg_id) = editing_id {
+                if let Some(msg_id) = editing_id {
+                    let client = self.client.clone();
+                    let body_for_req = body.clone();
+                    return Task::perform(
+                        async move {
                             client
                                 .edit_message(
                                     workspace_id,
                                     channel_id,
                                     msg_id,
                                     EditMessageRequest {
-                                        content: MessageContent::plaintext(body),
+                                        content: MessageContent::plaintext(body_for_req),
                                     },
                                 )
                                 .await
                                 .map(|_| ())
-                                .map_err(|e| e.to_string())
-                        } else {
-                            client
-                                .send_message(
-                                    workspace_id,
-                                    channel_id,
-                                    SendMessageRequest {
-                                        author: ActorRef::ephemeral_user(author),
-                                        content: MessageContent::plaintext(body),
-                                        thread_id: None,
-                                        client_nonce: Some(EntityId::now().to_string()),
-                                    },
-                                )
-                                .await
-                                .map(|_| ())
-                                .map_err(|e| e.to_string())
-                        }
-                    },
-                    |res| cosmic::Action::App(Message::SendFinished(res)),
+                                .map_err(|e| humanize_client_error(&e))
+                        },
+                        move |result| {
+                            cosmic::Action::App(Message::EditMessageFinished {
+                                channel_id,
+                                message_id: msg_id,
+                                body: body.clone(),
+                                result,
+                            })
+                        },
+                    );
+                }
+
+                let local_id = EntityId::now();
+                self.pending_messages.push(PendingMessage {
+                    local_id,
+                    workspace_id,
+                    channel_id,
+                    thread_id: None,
+                    body: body.clone(),
+                    status: PendingSendStatus::Sending,
+                });
+                return self.send_pending_message_task(
+                    local_id,
+                    workspace_id,
+                    channel_id,
+                    None,
+                    body,
                 );
+            }
+            Message::MessageSendFinished { local_id, result } => match result {
+                Ok(msg) => {
+                    self.pending_messages.retain(|p| p.local_id != local_id);
+                    self.last_error = None;
+                    if let Some(ref cache) = self.local_cache {
+                        let _ = cache.upsert_message(&msg);
+                    }
+                    self.state
+                        .apply_gateway_event(GatewayEvent::MessageCreated { message: msg });
+                }
+                Err(err) => {
+                    if let Some(pending) = self
+                        .pending_messages
+                        .iter_mut()
+                        .find(|p| p.local_id == local_id)
+                    {
+                        pending.status = PendingSendStatus::Failed(err);
+                    }
+                }
+            },
+            Message::EditMessageFinished {
+                channel_id,
+                message_id,
+                body,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.last_error = None;
+                }
+                Err(err) => {
+                    self.last_error = Some(format!("Failed to save edit: {err}"));
+                    if self.state.active_channel_id == Some(channel_id) {
+                        if self.draft_text().trim().is_empty() {
+                            self.editing_message_id = Some(message_id);
+                            self.draft_content = text_editor::Content::with_text(&body);
+                        }
+                    } else {
+                        self.channel_drafts
+                            .entry(channel_id)
+                            .or_insert_with(|| ChannelDraft {
+                                text: body,
+                                attachments: Vec::new(),
+                                editing_message_id: Some(message_id),
+                            });
+                    }
+                }
+            },
+            Message::RetryPendingMessage(local_id) => {
+                if let Some(pending) = self
+                    .pending_messages
+                    .iter_mut()
+                    .find(|p| p.local_id == local_id)
+                {
+                    pending.status = PendingSendStatus::Sending;
+                    let workspace_id = pending.workspace_id;
+                    let channel_id = pending.channel_id;
+                    let thread_id = pending.thread_id;
+                    let body = pending.body.clone();
+                    return self.send_pending_message_task(
+                        local_id,
+                        workspace_id,
+                        channel_id,
+                        thread_id,
+                        body,
+                    );
+                }
+            }
+            Message::RestorePendingToDraft(local_id) => {
+                if let Some(pos) = self
+                    .pending_messages
+                    .iter()
+                    .position(|p| p.local_id == local_id)
+                {
+                    let pending = self.pending_messages.remove(pos);
+                    if let Some(tid) = pending.thread_id {
+                        let is_active_thread = matches!(
+                            self.center_view,
+                            CenterView::Thread { thread_id: Some(cur), .. } if cur == tid
+                        );
+                        if is_active_thread {
+                            if self.thread_draft.trim().is_empty() {
+                                self.thread_draft = pending.body;
+                            } else {
+                                self.thread_draft.push(' ');
+                                self.thread_draft.push_str(&pending.body);
+                            }
+                        } else {
+                            self.thread_drafts
+                                .insert(ThreadDraftKey::Message(tid), pending.body);
+                        }
+                    } else if self.state.active_channel_id == Some(pending.channel_id) {
+                        let cur = self.draft_text();
+                        let next = if cur.trim().is_empty() {
+                            pending.body
+                        } else {
+                            format!("{cur}\n{}", pending.body)
+                        };
+                        self.draft_content = text_editor::Content::with_text(&next);
+                    } else {
+                        let entry = self.channel_drafts.entry(pending.channel_id).or_default();
+                        if entry.text.trim().is_empty() {
+                            entry.text = pending.body;
+                        } else {
+                            entry.text.push('\n');
+                            entry.text.push_str(&pending.body);
+                        }
+                    }
+                }
+            }
+            Message::DismissPendingMessage(local_id) => {
+                self.pending_messages.retain(|p| p.local_id != local_id);
             }
             Message::SendFinished(Err(err)) | Message::Error(err) => {
                 self.last_error = Some(err);
@@ -1557,7 +1882,21 @@ impl cosmic::Application for App {
                             self.sync_active_workspace_profile_from_members();
                             avatar_fetch_task = self.fetch_missing_avatars();
                         }
+                        let deleted_channel_was_active = matches!(
+                            &event,
+                            GatewayEvent::ChannelDeleted { channel_id, .. }
+                                if self.state.active_channel_id == Some(*channel_id)
+                        );
+                        if let GatewayEvent::ChannelDeleted { channel_id, .. } = &event {
+                            self.channel_drafts.remove(channel_id);
+                            self.pending_messages
+                                .retain(|p| p.channel_id != *channel_id);
+                        }
                         self.state.apply_gateway_event(event);
+                        if deleted_channel_was_active {
+                            self.center_view = CenterView::Channel;
+                            self.load_active_channel_draft();
+                        }
                         if let Some((ws_id, ch_id)) = refresh_reactions {
                             let client = self.client.clone();
                             return Task::batch(vec![
@@ -1601,17 +1940,86 @@ impl cosmic::Application for App {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        cosmic::iced::event::listen_with(|event, _status, _id| {
-            if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key, modifiers, ..
-            }) = event
-                && modifiers.command()
-                && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("k"))
-            {
-                return Some(Message::ToggleSearch);
-            }
-            None
-        })
+        let right_overlay_open =
+            self.right_view != RightView::Hidden && self.should_overlay_right_panel();
+        if self.confirm_delete_channel.is_some() {
+            cosmic::iced::event::listen_with(|event, _status, _id| {
+                if let cosmic::iced::Event::Window(window::Event::Resized(size)) = event {
+                    return Some(Message::WindowResized(size.width));
+                }
+                if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    ..
+                }) = event
+                {
+                    if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
+                        return Some(Message::CancelDeleteChannel);
+                    }
+                    if modifiers.command()
+                        && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("k"))
+                    {
+                        return Some(Message::ToggleSearch);
+                    }
+                    if modifiers.command()
+                        && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("b"))
+                    {
+                        return Some(Message::ToggleSidebar);
+                    }
+                }
+                None
+            })
+        } else if right_overlay_open {
+            cosmic::iced::event::listen_with(|event, _status, _id| {
+                if let cosmic::iced::Event::Window(window::Event::Resized(size)) = event {
+                    return Some(Message::WindowResized(size.width));
+                }
+                if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    ..
+                }) = event
+                {
+                    if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
+                        return Some(Message::CloseRightPanel);
+                    }
+                    if modifiers.command()
+                        && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("k"))
+                    {
+                        return Some(Message::ToggleSearch);
+                    }
+                    if modifiers.command()
+                        && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("b"))
+                    {
+                        return Some(Message::ToggleSidebar);
+                    }
+                }
+                None
+            })
+        } else {
+            cosmic::iced::event::listen_with(|event, _status, _id| {
+                if let cosmic::iced::Event::Window(window::Event::Resized(size)) = event {
+                    return Some(Message::WindowResized(size.width));
+                }
+                if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    ..
+                }) = event
+                    && modifiers.command()
+                {
+                    if matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("k"))
+                    {
+                        return Some(Message::ToggleSearch);
+                    }
+                    if matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("b"))
+                    {
+                        return Some(Message::ToggleSidebar);
+                    }
+                }
+                None
+            })
+        }
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
@@ -1631,32 +2039,47 @@ impl cosmic::Application for App {
             &self.state.connection,
             &self.avatar_cache,
         );
-        let sidebar = view_sidebar(
-            &self.state,
-            active_ws,
-            &self.center_view,
-            self.sidebar_width,
-            self.creating_channel,
-            &self.new_channel_name,
-            self.creating_workspace,
-            &self.new_workspace_name,
-            !self.workspace_members.is_empty(),
-        );
-        let resize_handle = sidebar_resize_handle(self.sidebar_width, Message::ResizeSidebar);
         let center = self.view_center();
-
-        let mut panes = vec![rail, v_hairline(), sidebar, resize_handle, center];
-        if let Some(right) = view_right_panel(
+        let right_as_overlay = self.should_overlay_right_panel();
+        let right_panel = view_right_panel(
             &self.right_view,
             &self.workspace_members,
             &self.invite_handle_input,
             &self.avatar_cache,
-        ) {
-            panes.push(v_hairline());
-            panes.push(right);
+            right_as_overlay,
+        );
+
+        let mut panes = vec![rail, v_hairline()];
+        if !self.sidebar_collapsed {
+            let eff_sidebar_w = self.effective_sidebar_width();
+            let sidebar = view_sidebar(
+                &self.state,
+                active_ws,
+                &self.center_view,
+                eff_sidebar_w,
+                self.creating_channel,
+                &self.new_channel_name,
+                self.creating_workspace,
+                &self.new_workspace_name,
+                !self.workspace_members.is_empty(),
+            );
+            let resize_handle = sidebar_resize_handle(eff_sidebar_w, Message::ResizeSidebar);
+            panes.push(sidebar);
+            panes.push(resize_handle);
+        }
+        panes.push(center);
+
+        let mut overlay_right: Option<Element<'_, Self::Message>> = None;
+        if let Some(right) = right_panel {
+            if right_as_overlay {
+                overlay_right = Some(right);
+            } else {
+                panes.push(v_hairline());
+                panes.push(right);
+            }
         }
 
-        widget::column::with_children(vec![
+        let mut root: Element<'_, Self::Message> = widget::column::with_children(vec![
             h_hairline(),
             widget::row::with_children(panes)
                 .height(Length::Fill)
@@ -1665,17 +2088,362 @@ impl cosmic::Application for App {
         ])
         .height(Length::Fill)
         .width(Length::Fill)
-        .into()
+        .into();
+
+        if let Some(drawer) = overlay_right {
+            let backdrop = widget::button::custom(
+                widget::container(widget::space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(
+                        |_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                            background: Some(Background::Color(alpha(Color::BLACK, 0.38))),
+                            ..Default::default()
+                        },
+                    ),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(0)
+            .class(flat_hover_button_class(0.0))
+            .on_press(Message::CloseRightPanel);
+
+            let aligned_drawer = widget::container(drawer)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End);
+
+            root = cosmic::iced::widget::stack![root, backdrop, aligned_drawer]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        if let Some(ref target) = self.confirm_delete_channel {
+            let modal = self.view_delete_channel_modal(target);
+            cosmic::iced::widget::stack![root, modal]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            root
+        }
     }
 }
 
 impl App {
+    fn scroll_to_highlighted_message_task(&mut self) -> Task<Message> {
+        let Some(target_id) = self.highlighted_message_id else {
+            return Task::none();
+        };
+        let all_msgs = self.state.active_messages();
+        if let Some(found) = all_msgs.iter().find(|m| m.id == target_id)
+            && let Some(parent_id) = found.thread_id
+        {
+            let title = all_msgs
+                .iter()
+                .find(|m| m.id == parent_id)
+                .and_then(|p| p.content.as_plaintext())
+                .unwrap_or("Thread discussion")
+                .to_string();
+            self.center_view = CenterView::Thread {
+                thread_id: Some(parent_id),
+                title,
+                entity_key: None,
+            };
+            self.load_thread_draft(&ThreadDraftKey::Message(parent_id));
+            return Task::none();
+        }
+        let top_level: Vec<_> = all_msgs.iter().filter(|m| m.thread_id.is_none()).collect();
+        let Some(pos) = top_level.iter().position(|m| m.id == target_id) else {
+            return Task::none();
+        };
+        let y = if top_level.len() <= 1 {
+            0.0
+        } else {
+            (pos as f32 / (top_level.len() - 1) as f32).clamp(0.0, 1.0)
+        };
+        cosmic::iced::widget::operation::snap_to(
+            self.message_list_scroll_id.clone(),
+            scrollable::RelativeOffset { x: 0.0, y },
+        )
+    }
+
+    fn effective_sidebar_width(&self) -> f32 {
+        if self.sidebar_collapsed {
+            0.0
+        } else {
+            let max_for_window = (self.window_width - RAIL_WIDTH - 440.0).max(SIDEBAR_MIN_WIDTH);
+            self.sidebar_width
+                .clamp(SIDEBAR_MIN_WIDTH, max_for_window.min(SIDEBAR_MAX_WIDTH))
+        }
+    }
+
+    fn should_overlay_right_panel(&self) -> bool {
+        let docked_center =
+            self.window_width - RAIL_WIDTH - self.effective_sidebar_width() - RIGHT_PANEL_WIDTH;
+        docked_center < MIN_CENTER_DOCKED_WIDTH
+    }
+
+    fn effective_center_width(&self) -> f32 {
+        let right_w = if self.right_view != RightView::Hidden && !self.should_overlay_right_panel()
+        {
+            RIGHT_PANEL_WIDTH
+        } else {
+            0.0
+        };
+        (self.window_width - RAIL_WIDTH - self.effective_sidebar_width() - right_w).max(320.0)
+    }
     fn draft_text(&self) -> String {
         let mut s = self.draft_content.text();
         if s.ends_with('\n') {
             s.pop();
         }
         s
+    }
+
+    fn save_active_channel_draft(&mut self) {
+        let Some(channel_id) = self.state.active_channel_id else {
+            return;
+        };
+        let text = self.draft_text();
+        if text.is_empty() && self.attachments.is_empty() && self.editing_message_id.is_none() {
+            self.channel_drafts.remove(&channel_id);
+        } else {
+            self.channel_drafts.insert(
+                channel_id,
+                ChannelDraft {
+                    text,
+                    attachments: self.attachments.clone(),
+                    editing_message_id: self.editing_message_id,
+                },
+            );
+        }
+    }
+
+    fn load_active_channel_draft(&mut self) {
+        let draft = self
+            .state
+            .active_channel_id
+            .and_then(|id| self.channel_drafts.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        self.draft_content = text_editor::Content::with_text(&draft.text);
+        self.attachments = draft.attachments;
+        self.editing_message_id = draft.editing_message_id;
+        self.composer_popover = ComposerPopover::None;
+    }
+
+    fn switch_to_channel(&mut self, channel_id: EntityId) {
+        self.save_active_thread_draft();
+        self.channel_menu_open = false;
+        if self.state.active_channel_id != Some(channel_id) {
+            self.save_active_channel_draft();
+            self.state.select_channel(channel_id);
+            self.load_active_channel_draft();
+        }
+        self.center_view = CenterView::Channel;
+    }
+
+    fn active_thread_draft_key(&self) -> Option<ThreadDraftKey> {
+        match &self.center_view {
+            CenterView::Thread {
+                thread_id: Some(tid),
+                ..
+            } => Some(ThreadDraftKey::Message(*tid)),
+            CenterView::Thread {
+                thread_id: None,
+                entity_key: Some(key),
+                ..
+            } => Some(ThreadDraftKey::CardRoom(key.clone())),
+            _ => None,
+        }
+    }
+
+    fn save_active_thread_draft(&mut self) {
+        let Some(key) = self.active_thread_draft_key() else {
+            return;
+        };
+        if self.thread_draft.is_empty() {
+            self.thread_drafts.remove(&key);
+        } else {
+            self.thread_drafts.insert(key, self.thread_draft.clone());
+        }
+    }
+
+    fn load_thread_draft(&mut self, key: &ThreadDraftKey) {
+        self.thread_draft = self.thread_drafts.get(key).cloned().unwrap_or_default();
+    }
+
+    fn send_pending_message_task(
+        &self,
+        local_id: EntityId,
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        thread_id: Option<EntityId>,
+        body: String,
+    ) -> Task<Message> {
+        let client = self.client.clone();
+        let author = self.state.username.clone();
+        Task::perform(
+            async move {
+                client
+                    .send_message(
+                        workspace_id,
+                        channel_id,
+                        SendMessageRequest {
+                            author: ActorRef::ephemeral_user(author),
+                            content: MessageContent::plaintext(body),
+                            thread_id,
+                            client_nonce: Some(local_id.to_string()),
+                        },
+                    )
+                    .await
+                    .map_err(|e| humanize_client_error(&e))
+            },
+            move |result| cosmic::Action::App(Message::MessageSendFinished { local_id, result }),
+        )
+    }
+
+    fn view_pending_message_row<'a>(&self, pending: &'a PendingMessage) -> Element<'a, Message> {
+        let is_failed = matches!(pending.status, PendingSendStatus::Failed(_));
+        let status_el: Element<'a, Message> = match &pending.status {
+            PendingSendStatus::Sending => muted_caption("Sending…"),
+            PendingSendStatus::Failed(_) => tone_pill("Failed to send", Tone::Danger),
+        };
+
+        let header = widget::row::with_children(vec![
+            widget::text::body(self.state.username.clone())
+                .size(14)
+                .into(),
+            status_el,
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut col = widget::column::with_capacity(4)
+            .spacing(6)
+            .push(header)
+            .push(widget::text::body(pending.body.clone()).size(15));
+
+        if let PendingSendStatus::Failed(reason) = &pending.status {
+            col = col.push(colored_caption(reason, to_color(TOKENS.danger)));
+            let actions = widget::row::with_children(vec![
+                nyar_button(
+                    "Retry",
+                    BtnKind::Primary,
+                    Message::RetryPendingMessage(pending.local_id),
+                ),
+                nyar_button(
+                    "Edit",
+                    BtnKind::Subtle,
+                    Message::RestorePendingToDraft(pending.local_id),
+                ),
+                nyar_button(
+                    "Discard",
+                    BtnKind::Subtle,
+                    Message::DismissPendingMessage(pending.local_id),
+                ),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center);
+            col = col.push(actions);
+        }
+
+        let card = widget::container(col)
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(move |theme: &cosmic::Theme| {
+                let mut style = elevated_box(theme, TOKENS.radius_md);
+                if is_failed {
+                    let danger = to_color(TOKENS.danger);
+                    style.background = Some(Background::Color(alpha(danger, 0.08)));
+                    style.border.color = alpha(danger, 0.45);
+                }
+                style
+            });
+
+        widget::container(card)
+            .width(Length::Fill)
+            .padding([4, 22])
+            .into()
+    }
+
+    fn view_delete_channel_modal<'a>(
+        &self,
+        target: &'a DeleteChannelTarget,
+    ) -> Element<'a, Message> {
+        let ch_name = &target.channel_name;
+        let dialog_content = widget::column::with_children(vec![
+            widget::text::title4(format!("Delete #{ch_name}?")).into(),
+            muted_caption(&format!(
+                "This will permanently delete #{ch_name} and all its messages. This action cannot be undone."
+            )),
+            widget::row::with_children(vec![
+                widget::space::horizontal().into(),
+                nyar_button("Cancel", BtnKind::Subtle, Message::CancelDeleteChannel),
+                nyar_button(
+                    &format!("Delete #{ch_name}"),
+                    BtnKind::Danger,
+                    Message::ConfirmDeleteChannel,
+                ),
+            ])
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+        ])
+        .spacing(14);
+
+        let card = widget::container(dialog_content)
+            .width(Length::Fixed(420.0))
+            .padding(20)
+            .style(|theme: &cosmic::Theme| {
+                let ct = theme.cosmic();
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from(
+                        ct.secondary_container_color(),
+                    ))),
+                    border: cosmic::iced::Border {
+                        color: Color::from(ct.bg_divider()),
+                        width: 1.0,
+                        radius: TOKENS.radius_lg.into(),
+                    },
+                    shadow: cosmic::iced::Shadow {
+                        color: alpha(Color::BLACK, 0.45),
+                        offset: cosmic::iced::Vector::new(0.0, 10.0),
+                        blur_radius: 28.0,
+                    },
+                    ..Default::default()
+                }
+            });
+
+        let backdrop = widget::button::custom(
+            widget::container(widget::space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(
+                    |_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(alpha(Color::BLACK, 0.55))),
+                        ..Default::default()
+                    },
+                ),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(0)
+        .class(flat_hover_button_class(0.0))
+        .on_press(Message::CancelDeleteChannel);
+
+        let centered = widget::container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
+
+        cosmic::iced::widget::stack![backdrop, centered]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn fetch_messages_task(&self, channel_id: EntityId) -> Task<Message> {
@@ -1694,7 +2462,7 @@ impl App {
                 let messages = client
                     .list_messages(workspace_id, channel_id, 100)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| humanize_client_error(&e))?;
                 let reactions = client
                     .list_channel_reactions(workspace_id, channel_id)
                     .await
@@ -1748,54 +2516,6 @@ impl App {
             .map(|c| c.name.as_str())
             .unwrap_or("general");
 
-        let in_voice = self.in_voice;
-        let voice_icon = widget::svg(widget::svg::Handle::from_memory(SVG_VOICE))
-            .width(Length::Fixed(16.0))
-            .height(Length::Fixed(16.0))
-            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
-                let ct = theme.cosmic();
-                let color = if in_voice {
-                    Color::from(ct.accent_color())
-                } else {
-                    alpha(Color::from(ct.on_bg_color()), 0.80)
-                };
-                cosmic::iced::widget::svg::Style { color: Some(color) }
-            })));
-        let voice_label = if in_voice { "In Voice (1)" } else { "Voice" };
-        let voice_btn: Element<'_, Message> = widget::button::custom(
-            widget::container(
-                widget::row::with_children(vec![
-                    voice_icon.into(),
-                    widget::text::body(voice_label).size(14).into(),
-                ])
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 12])
-            .style(move |theme: &cosmic::Theme| {
-                let ct = theme.cosmic();
-                if in_voice {
-                    let accent = Color::from(ct.accent_color());
-                    cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(alpha(accent, 0.16))),
-                        text_color: Some(accent),
-                        border: cosmic::iced::Border {
-                            color: alpha(accent, 0.42),
-                            width: 1.0,
-                            radius: TOKENS.radius_sm.into(),
-                        },
-                        ..Default::default()
-                    }
-                } else {
-                    elevated_box(theme, TOKENS.radius_sm)
-                }
-            }),
-        )
-        .padding(0)
-        .class(flat_hover_button_class(TOKENS.radius_sm))
-        .on_press(Message::ToggleVoice)
-        .into();
-
         let members_active = self.right_view == RightView::Members;
         let members_icon = widget::svg(widget::svg::Handle::from_memory(SVG_USERS))
             .width(Length::Fixed(18.0))
@@ -1809,11 +2529,7 @@ impl App {
                 };
                 cosmic::iced::widget::svg::Style { color: Some(color) }
             })));
-        let member_count_label = if self.workspace_members.is_empty() {
-            "5".to_string()
-        } else {
-            self.workspace_members.len().to_string()
-        };
+        let member_count_label = self.workspace_members.len().to_string();
         let members_btn = widget::button::custom(
             widget::container(
                 widget::row::with_children(vec![
@@ -1847,24 +2563,111 @@ impl App {
         .class(flat_hover_button_class(TOKENS.radius_sm))
         .on_press(Message::ToggleMembersPanel);
 
-        let mut title_col = widget::column::with_capacity(2)
-            .spacing(2)
-            .push(widget::text::title3(format!("#{ch_name}")));
-        if self.workspace_members.is_empty() {
-            title_col = title_col.push(muted_caption("Team updates, deploys & live incidents"));
-        }
+        let sidebar_collapsed = self.sidebar_collapsed;
+        let sidebar_icon = widget::svg(widget::svg::Handle::from_memory(SVG_SIDEBAR))
+            .width(Length::Fixed(16.0))
+            .height(Length::Fixed(16.0))
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+                let ct = theme.cosmic();
+                let color = if sidebar_collapsed {
+                    Color::from(ct.accent_color())
+                } else {
+                    alpha(Color::from(ct.on_bg_color()), 0.78)
+                };
+                cosmic::iced::widget::svg::Style { color: Some(color) }
+            })));
+        let sidebar_toggle_btn =
+            widget::button::custom(widget::container(sidebar_icon).padding([8, 10]).style(
+                move |theme: &cosmic::Theme| {
+                    let ct = theme.cosmic();
+                    if sidebar_collapsed {
+                        let accent = Color::from(ct.accent_color());
+                        cosmic::iced::widget::container::Style {
+                            background: Some(Background::Color(alpha(accent, 0.16))),
+                            border: cosmic::iced::Border {
+                                color: alpha(accent, 0.42),
+                                width: 1.0,
+                                radius: TOKENS.radius_sm.into(),
+                            },
+                            ..Default::default()
+                        }
+                    } else {
+                        elevated_box(theme, TOKENS.radius_sm)
+                    }
+                },
+            ))
+            .padding(0)
+            .class(flat_hover_button_class(TOKENS.radius_sm))
+            .on_press(Message::ToggleSidebar);
+
+        let title_slot = widget::container(
+            widget::text::title3(format!("#{ch_name}"))
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true);
 
         let mut header_items: Vec<Element<'_, Message>> = vec![
-            title_col.into(),
-            widget::space::horizontal().into(),
-            voice_btn,
+            sidebar_toggle_btn.into(),
+            title_slot.into(),
             members_btn.into(),
         ];
         if self.state.channels.len() > 1 {
-            header_items.push(nyar_button(
-                "Delete",
-                BtnKind::Danger,
-                Message::DeleteActiveChannel,
+            let menu_open = self.channel_menu_open;
+            let more_trigger = widget::button::custom(
+                widget::container(widget::text::body("⋯").size(16))
+                    .padding([8, 12])
+                    .style(move |theme: &cosmic::Theme| {
+                        let ct = theme.cosmic();
+                        if menu_open {
+                            let accent = Color::from(ct.accent_color());
+                            cosmic::iced::widget::container::Style {
+                                background: Some(Background::Color(alpha(accent, 0.16))),
+                                text_color: Some(accent),
+                                border: cosmic::iced::Border {
+                                    color: alpha(accent, 0.42),
+                                    width: 1.0,
+                                    radius: TOKENS.radius_sm.into(),
+                                },
+                                ..Default::default()
+                            }
+                        } else {
+                            elevated_box(theme, TOKENS.radius_sm)
+                        }
+                    }),
+            )
+            .padding(0)
+            .class(flat_hover_button_class(TOKENS.radius_sm))
+            .on_press(Message::ToggleChannelMenu);
+
+            let channel_menu_popup = menu_open.then(|| {
+                let delete_row = widget::button::custom(
+                    widget::container(colored_caption(
+                        &format!("Delete #{ch_name}"),
+                        to_color(TOKENS.danger),
+                    ))
+                    .width(Length::Fill)
+                    .padding([8, 10]),
+                )
+                .width(Length::Fill)
+                .padding(0)
+                .class(flat_hover_button_class(TOKENS.radius_md))
+                .on_press(Message::RequestDeleteActiveChannel);
+
+                let menu_col = widget::column::with_children(vec![
+                    muted_caption("CHANNEL"),
+                    delete_row.into(),
+                ])
+                .spacing(4);
+                popup_card(menu_col, Length::Fixed(210.0))
+            });
+
+            header_items.push(anchored_popup(
+                more_trigger,
+                channel_menu_popup,
+                PopupPlacement::BottomEnd { gap: 6.0 },
+                true,
+                Some(Message::CloseChannelMenu),
             ));
         }
 
@@ -1889,8 +2692,12 @@ impl App {
             for entry in &cards {
                 strip = strip.push(view_compact_card_chip(entry));
             }
+            let card_scroller =
+                widget::scrollable(strip).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ));
             col = col.push(
-                widget::container(strip)
+                widget::container(card_scroller)
                     .width(Length::Fill)
                     .padding([2, 22]),
             );
@@ -1908,31 +2715,33 @@ impl App {
             col = col.push(widget::container(tone_caption(toast, Tone::Brand)).padding([0, 18]));
         }
 
+        let active_channel_id = self.state.active_channel_id;
         let all_msgs = self.state.active_messages();
         let top_level: Vec<_> = all_msgs.iter().filter(|m| m.thread_id.is_none()).collect();
-        let mut msg_col = widget::column::with_capacity(top_level.len() + 2)
-            .spacing(6)
-            .width(Length::Fill);
+        let pending_channel_msgs: Vec<_> = self
+            .pending_messages
+            .iter()
+            .filter(|p| Some(p.channel_id) == active_channel_id && p.thread_id.is_none())
+            .collect();
+        let mut msg_col =
+            widget::column::with_capacity(top_level.len() + pending_channel_msgs.len() + 2)
+                .spacing(2)
+                .width(Length::Fill);
 
-        if top_level.is_empty() {
+        if top_level.is_empty() && pending_channel_msgs.is_empty() {
             msg_col = msg_col
                 .height(Length::Fill)
                 .push(widget::space::vertical())
                 .push(
-                    widget::container(
-                        widget::column::with_children(vec![
-                            widget::text::title2(format!("#{ch_name}")).into(),
-                            muted_caption(&format!(
-                                "This is the start of #{ch_name}. Send a message below to get started."
-                            )),
-                        ])
-                        .spacing(6),
-                    )
-                    .padding([16, 22]),
+                    widget::container(muted_caption(&format!(
+                        "No messages in #{ch_name} yet. Send a message below to start the conversation."
+                    )))
+                    .padding([8, 22, 4, 22]),
                 );
         } else {
             for msg in top_level {
                 let is_hovered = self.hovered_message_id == Some(msg.id);
+                let is_highlighted = self.highlighted_message_id == Some(msg.id);
                 let menu_anchor = self
                     .context_menu
                     .and_then(|(id, anchor)| (id == msg.id).then_some(anchor));
@@ -1947,28 +2756,41 @@ impl App {
                     .count();
                 msg_col = msg_col.push(view_message_row(
                     msg,
-                    reply_count,
-                    is_hovered,
-                    menu_anchor,
+                    MessageRowState {
+                        reply_count,
+                        is_hovered,
+                        is_highlighted,
+                        menu_anchor,
+                    },
                     reactions,
                     &self.workspace_members,
                     &self.avatar_cache,
                 ));
             }
+            for pending in pending_channel_msgs {
+                msg_col = msg_col.push(self.view_pending_message_row(pending));
+            }
         }
 
         let draft_text = self.draft_text();
+        let compact_composer = self.effective_center_width() < 560.0;
         let composer = widget::container(view_composer(
             ch_name,
             &self.draft_content,
             &draft_text,
             &self.attachments,
             self.composer_popover,
+            &self.workspace_members,
+            compact_composer,
         ))
         .width(Length::Fill)
         .padding([4, 22, 0, 22]);
 
-        col = col.push(widget::scrollable(msg_col).height(Length::Fill));
+        col = col.push(
+            widget::scrollable(msg_col)
+                .id(self.message_list_scroll_id.clone())
+                .height(Length::Fill),
+        );
         if self.editing_message_id.is_some() {
             let edit_banner = widget::container(
                 widget::row::with_children(vec![
@@ -2043,44 +2865,74 @@ impl App {
             }
         }
 
-        if !self.search_results.is_empty() {
+        let trimmed_q = self.search_query.trim();
+        let has_current_results =
+            self.search_submitted_query.as_deref() == Some(trimmed_q) && !trimmed_q.is_empty();
+
+        if self.search_loading {
             results_col = results_col.push(h_hairline());
-            results_col = results_col.push(muted_caption("MESSAGE MATCHES (FTS5)"));
-            for hit in &self.search_results {
-                let ch_label = self
-                    .state
-                    .channels
-                    .iter()
-                    .find(|c| c.id == hit.channel_id)
-                    .map(|c| format!("#{}", c.name))
-                    .unwrap_or_else(|| "#channel".into());
-                let card = widget::column::with_children(vec![
-                    widget::row::with_children(vec![
-                        tone_caption(&hit.author_name, Tone::Brand),
-                        muted_caption(&ch_label),
-                        widget::space::horizontal().into(),
-                        muted_caption(&hit.created_at.format("%H:%M").to_string()),
+            results_col = results_col.push(muted_caption(&format!(
+                "Searching message history for \"{trimmed_q}\"…"
+            )));
+        } else if let Some(ref err) = self.search_error {
+            results_col = results_col.push(h_hairline());
+            results_col = results_col.push(colored_caption(
+                &format!("Search failed: {err}"),
+                to_color(TOKENS.danger),
+            ));
+        } else if has_current_results {
+            results_col = results_col.push(h_hairline());
+            if self.search_results.is_empty() {
+                results_col = results_col.push(muted_caption(&format!(
+                    "No messages matched \"{trimmed_q}\"."
+                )));
+            } else {
+                results_col = results_col.push(muted_caption(&format!(
+                    "MESSAGE MATCHES ({})",
+                    self.search_results.len()
+                )));
+                for hit in &self.search_results {
+                    let ch_label = self
+                        .state
+                        .channels
+                        .iter()
+                        .find(|c| c.id == hit.channel_id)
+                        .map(|c| format!("#{}", c.name))
+                        .unwrap_or_else(|| "#channel".into());
+                    let card = widget::column::with_children(vec![
+                        widget::row::with_children(vec![
+                            tone_caption(&hit.author_name, Tone::Brand),
+                            muted_caption(&ch_label),
+                            widget::space::horizontal().into(),
+                            muted_caption(&hit.created_at.format("%H:%M").to_string()),
+                        ])
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                        widget::text::body(hit.snippet.clone()).size(14).into(),
                     ])
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .into(),
-                    widget::text::body(hit.snippet.clone()).size(14).into(),
-                ])
-                .spacing(4);
-                let btn = widget::button::custom(
-                    widget::container(card)
-                        .width(Length::Fill)
-                        .padding([10, 12])
-                        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
-                )
-                .width(Length::Fill)
-                .padding(0)
-                .class(flat_hover_button_class(TOKENS.radius_sm))
-                .on_press(Message::SelectChannel(hit.channel_id));
-                results_col = results_col.push(btn);
+                    .spacing(4);
+                    let btn = widget::button::custom(
+                        widget::container(card)
+                            .width(Length::Fill)
+                            .padding([10, 12])
+                            .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
+                    )
+                    .width(Length::Fill)
+                    .padding(0)
+                    .class(flat_hover_button_class(TOKENS.radius_sm))
+                    .on_press(Message::JumpToMessage {
+                        channel_id: hit.channel_id,
+                        message_id: hit.message_id,
+                    });
+                    results_col = results_col.push(btn);
+                }
             }
-        } else if !q_lower.is_empty() && !self.search_loading {
-            results_col = results_col.push(muted_caption("Press Enter to search message history."));
+        } else if !q_lower.is_empty() {
+            results_col = results_col.push(h_hairline());
+            results_col = results_col.push(muted_caption(
+                "Press Enter or click Search to search message history.",
+            ));
         }
 
         widget::container(
@@ -2218,11 +3070,8 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
         if self.profile_edit_avatar_sha.is_some() {
-            avatar_actions = avatar_actions.push(nyar_button(
-                "Remove",
-                BtnKind::Danger,
-                Message::ClearAvatar,
-            ));
+            avatar_actions =
+                avatar_actions.push(nyar_button("Remove", BtnKind::Danger, Message::ClearAvatar));
         }
 
         let save_label = if self.profile_saving {
@@ -2262,10 +3111,10 @@ impl App {
                 widget::column::with_children(vec![
                     muted_caption("WORKSPACE NICKNAME (OPTIONAL)"),
                     widget::text_input("workspace_nick (optional)", &self.profile_edit_nickname)
-                    .on_input(Message::ProfileNicknameChanged)
-                    .on_submit(|_| Message::SaveWorkspaceProfile)
-                    .width(Length::Fill)
-                    .into(),
+                        .on_input(Message::ProfileNicknameChanged)
+                        .on_submit(|_| Message::SaveWorkspaceProfile)
+                        .width(Length::Fill)
+                        .into(),
                 ])
                 .spacing(4)
                 .into(),
@@ -2444,19 +3293,6 @@ impl App {
             .spacing(2)
             .into(),
             widget::space::horizontal().into(),
-            nyar_button(
-                if self.in_voice {
-                    "In Voice"
-                } else {
-                    "Join Voice (3)"
-                },
-                if self.in_voice {
-                    BtnKind::Primary
-                } else {
-                    BtnKind::Subtle
-                },
-                Message::ToggleVoice,
-            ),
         ])
         .spacing(10)
         .align_y(Alignment::Center);
@@ -2476,7 +3312,12 @@ impl App {
             col = col.push(view_full_live_card(entry));
         }
 
-        if let Some(toast) = &self.toast {
+        if let Some(err) = &self.last_error {
+            col = col.push(colored_caption(
+                &format!("Error: {err}"),
+                to_color(TOKENS.danger),
+            ));
+        } else if let Some(toast) = &self.toast {
             col = col.push(tone_caption(toast, Tone::Brand));
         }
 
@@ -2512,11 +3353,18 @@ impl App {
                 replies_col = replies_col.push(parent_box);
             }
 
+            let pending_replies: Vec<_> = self
+                .pending_messages
+                .iter()
+                .filter(|p| {
+                    Some(p.channel_id) == self.state.active_channel_id && p.thread_id == Some(tid)
+                })
+                .collect();
             let replies: Vec<_> = all_msgs
                 .iter()
                 .filter(|m| m.thread_id == Some(tid))
                 .collect();
-            if replies.is_empty() {
+            if replies.is_empty() && pending_replies.is_empty() {
                 replies_col =
                     replies_col.push(muted_caption("No replies yet. Start the thread below."));
             } else {
@@ -2547,29 +3395,94 @@ impl App {
                     .spacing(3);
                     replies_col = replies_col.push(item);
                 }
+                for pending in pending_replies {
+                    replies_col = replies_col.push(self.view_pending_message_row(pending));
+                }
             }
         } else {
             replies_col = replies_col.push(muted_caption("Live card discussion room."));
         }
 
-        let reply_composer = widget::row::with_children(vec![
-            widget::text_input("Reply in thread…", &self.thread_draft)
-                .on_input(Message::ThreadDraftChanged)
-                .on_submit(|_| Message::SendThreadReply)
-                .width(Length::Fill)
-                .into(),
-            nyar_icon_button(SVG_SEND, BtnKind::Primary, Message::SendThreadReply),
-        ])
-        .spacing(8);
+        let footer: Element<'_, Message> = if thread_id.is_some() {
+            let can_send = !self.thread_draft.trim().is_empty();
+            widget::row::with_children(vec![
+                widget::text_input("Reply in thread…", &self.thread_draft)
+                    .on_input(Message::ThreadDraftChanged)
+                    .on_submit(|_| Message::SendThreadReply)
+                    .width(Length::Fill)
+                    .into(),
+                nyar_icon_button(
+                    SVG_SEND,
+                    if can_send {
+                        BtnKind::Primary
+                    } else {
+                        BtnKind::Subtle
+                    },
+                    Message::SendThreadReply,
+                ),
+            ])
+            .spacing(8)
+            .into()
+        } else {
+            widget::container(
+                widget::row::with_children(vec![
+                    muted_caption(&format!(
+                        "Card room replies are not available yet — discuss in #{ch_name}."
+                    )),
+                    widget::space::horizontal().into(),
+                    nyar_button(
+                        &format!("Open #{ch_name}"),
+                        BtnKind::Subtle,
+                        Message::BackToChannel,
+                    ),
+                ])
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md))
+            .into()
+        };
 
         widget::container(
             col.push(widget::scrollable(replies_col).height(Length::Fill))
-                .push(reply_composer),
+                .push(footer),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .padding([0, 18])
         .into()
+    }
+}
+
+fn humanize_client_error(err: &ClientError) -> String {
+    match err {
+        ClientError::NotFound(_) => "Requested resource was not found.".to_string(),
+        ClientError::Http(http_err) => {
+            if http_err.is_connect() {
+                "Unable to reach server. Check your connection or if the server is running."
+                    .to_string()
+            } else if http_err.is_timeout() {
+                "Request timed out. Please try again.".to_string()
+            } else if let Some(status) = http_err.status() {
+                match status.as_u16() {
+                    401 => "Session expired. Please sign in again.".to_string(),
+                    403 => "You don't have permission to perform this action.".to_string(),
+                    404 => "Channel or message was not found.".to_string(),
+                    429 => "Too many requests. Please wait a moment and try again.".to_string(),
+                    500..=599 => format!(
+                        "Server error ({}). Please try again later.",
+                        status.as_u16()
+                    ),
+                    code => format!("Request failed (HTTP {code})."),
+                }
+            } else if http_err.is_request() {
+                "Couldn't send request to server. Check your connection.".to_string()
+            } else {
+                "Network error. Please try again.".to_string()
+            }
+        }
     }
 }
 
@@ -2584,20 +3497,22 @@ fn bootstrap_task(client: NyarClient) -> Task<Message> {
                 if e.is_unauthorized() {
                     BootstrapErr::Unauthorized
                 } else {
-                    BootstrapErr::Other(e.to_string())
+                    BootstrapErr::Other(humanize_client_error(&e))
                 }
             })?;
             let Some(ws) = workspaces.first() else {
-                return Err(BootstrapErr::Other("no workspaces on server".to_string()));
+                return Err(BootstrapErr::Other(
+                    "No workspaces found on server.".to_string(),
+                ));
             };
             let channels = client
                 .list_channels(ws.id)
                 .await
-                .map_err(|e| BootstrapErr::Other(e.to_string()))?;
+                .map_err(|e| BootstrapErr::Other(humanize_client_error(&e)))?;
             let cards = client
                 .list_cards(ws.id)
                 .await
-                .map_err(|e| BootstrapErr::Other(e.to_string()))?;
+                .map_err(|e| BootstrapErr::Other(humanize_client_error(&e)))?;
             let members = client.list_members(ws.id).await.unwrap_or_default();
             Ok::<_, BootstrapErr>((workspaces, channels, cards, members))
         },
@@ -2622,11 +3537,11 @@ fn load_workspace_task(client: NyarClient, workspace_id: EntityId) -> Task<Messa
             let channels = client
                 .list_channels(workspace_id)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| humanize_client_error(&e))?;
             let cards = client
                 .list_cards(workspace_id)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| humanize_client_error(&e))?;
             let members = client.list_members(workspace_id).await.unwrap_or_default();
             Ok::<_, String>((channels, cards, members))
         },

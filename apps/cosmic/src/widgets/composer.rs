@@ -2,12 +2,13 @@ use cosmic::Element;
 use cosmic::iced::widget::text_editor;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, keyboard};
 use cosmic::widget;
+use nyar_client::WorkspaceMemberInfo;
 use nyar_ui_core::Tone;
 
-use crate::message::{ComposerPopover, MOCK_MEMBERS, Message};
+use crate::message::{ComposerPopover, Message};
 use crate::widgets::popup::{PopupPlacement, anchored_popup, popup_card};
 use crate::widgets::{
-    BtnKind, SVG_MIC, SVG_PLUS, SVG_SEND, SVG_SMILE, TOKENS, alpha, composer_svg_btn, elevated_box,
+    BtnKind, SVG_PLUS, SVG_SEND, SVG_SMILE, TOKENS, alpha, composer_svg_btn, elevated_box,
     flat_hover_button_class, muted_caption, nyar_icon_button, quick_emoji_btn, tone_caption,
     tone_pill,
 };
@@ -30,6 +31,8 @@ pub fn view_composer<'a>(
     draft_text: &str,
     attachments: &'a [(String, Option<String>)],
     popover_state: ComposerPopover,
+    members: &'a [WorkspaceMemberInfo],
+    compact: bool,
 ) -> Element<'a, Message> {
     let mut box_col = widget::column::with_capacity(4).spacing(10);
 
@@ -118,19 +121,20 @@ pub fn view_composer<'a>(
         Some(Message::CloseComposerPopover),
     );
 
-    let primary_action = if draft_text.trim().is_empty() && attachments.is_empty() {
-        nyar_icon_button(
-            SVG_MIC,
-            BtnKind::Subtle,
-            Message::CardActionClicked("Record voice note (auto-transcribed)".into()),
-        )
-    } else {
-        nyar_icon_button(SVG_SEND, BtnKind::Primary, Message::SendMessage)
-    };
+    let can_send = !draft_text.trim().is_empty() || !attachments.is_empty();
+    let primary_action = nyar_icon_button(
+        SVG_SEND,
+        if can_send {
+            BtnKind::Primary
+        } else {
+            BtnKind::Subtle
+        },
+        Message::SendMessage,
+    );
 
     let mut action_items: Vec<Element<'_, Message>> =
         vec![plus_btn, smile_btn, widget::space::horizontal().into()];
-    if !draft_text.trim().is_empty() {
+    if !compact && !draft_text.trim().is_empty() {
         action_items.push(muted_caption("Shift+Enter — new line"));
     }
     action_items.push(primary_action);
@@ -150,7 +154,7 @@ pub fn view_composer<'a>(
     let trigger_popup = if draft_text.starts_with('/') {
         Some(view_slash_popup(draft_text))
     } else {
-        active_mention_query(draft_text).map(view_mention_popup)
+        active_mention_query(draft_text).map(|q| view_mention_popup(q, members))
     };
 
     anchored_popup(
@@ -163,17 +167,12 @@ pub fn view_composer<'a>(
 }
 
 fn view_attach_popup<'a>() -> Element<'a, Message> {
-    let items: [(&str, &str, Message); 3] = [
-        ("📎", "File or Image", Message::PickAttachmentFile),
+    let items: [(&str, &str, Message); 2] = [
+        ("↑", "File or Image", Message::PickAttachmentFile),
         (
             "</>",
             "Code / Log Snippet",
             Message::InsertDraftSnippet("```\n\n```".into()),
-        ),
-        (
-            "◉",
-            "Live Card",
-            Message::AttachDemoFile("live-card-draft.json".into()),
         ),
     ];
     let mut pop = widget::column::with_capacity(items.len() + 1)
@@ -251,72 +250,37 @@ fn view_slash_popup<'a>(draft_text: &str) -> Element<'a, Message> {
     popup_card(pop, Length::Fixed(420.0))
 }
 
-fn view_mention_popup<'a>(query: &str) -> Element<'a, Message> {
+fn view_mention_popup<'a>(query: &str, members: &'a [WorkspaceMemberInfo]) -> Element<'a, Message> {
     let q = query.to_lowercase();
 
-    let role_groups = [
-        (
-            "@oncall",
-            "On-call rotation · Alice K.",
-            "URGENT",
-            Tone::Danger,
-        ),
-        ("@sre", "SRE / Observability · Bob M.", "ROLE", Tone::Brand),
-        (
-            "@payments",
-            "Payments team · 2 members",
-            "TEAM",
-            Tone::Brand,
-        ),
-    ];
-
-    let mut pop = widget::column::with_capacity(10)
+    let mut pop = widget::column::with_capacity(members.len() + 2)
         .spacing(4)
-        .push(muted_caption("ROLES & PEOPLE"));
+        .push(muted_caption("WORKSPACE MEMBERS"));
 
     let mut count = 0usize;
 
-    for (handle, desc, badge, badge_tone) in role_groups {
-        if q.is_empty() || handle.to_lowercase().contains(&q) || desc.to_lowercase().contains(&q) {
-            count += 1;
-            let row = widget::row::with_children(vec![
-                tone_caption(handle, badge_tone),
-                muted_caption(desc),
-                widget::space::horizontal().into(),
-                tone_pill(badge, badge_tone),
-            ])
-            .spacing(8)
-            .align_y(Alignment::Center);
-            let btn =
-                widget::button::custom(widget::container(row).width(Length::Fill).padding([7, 10]))
-                    .width(Length::Fill)
-                    .padding(0)
-                    .class(flat_hover_button_class(TOKENS.radius_md))
-                    .on_press(Message::InsertDraftSnippet(handle.into()));
-            pop = pop.push(btn);
-        }
-    }
-
-    for member in MOCK_MEMBERS {
-        let handle = format!("@{}", member.username);
+    for member in members {
+        let effective = member.effective_handle();
+        let handle = format!("@{effective}");
         let matches = q.is_empty()
-            || member.username.to_lowercase().contains(&q)
-            || member.full_name.to_lowercase().contains(&q)
-            || member.title.to_lowercase().contains(&q)
+            || effective.to_lowercase().contains(&q)
+            || member.handle.to_lowercase().contains(&q)
+            || member.display_name.to_lowercase().contains(&q)
             || member.roles.iter().any(|r| r.to_lowercase().contains(&q));
         if !matches {
             continue;
         }
         count += 1;
-        let desc = format!("{} · {}", member.full_name, member.title);
         let mut row = widget::row::with_capacity(4)
             .spacing(8)
             .align_y(Alignment::Center)
-            .push(tone_caption(&handle, Tone::Brand))
-            .push(muted_caption(&desc))
-            .push(widget::space::horizontal());
+            .push(tone_caption(&handle, Tone::Brand));
+        if !member.display_name.eq_ignore_ascii_case(effective) {
+            row = row.push(muted_caption(&member.display_name));
+        }
+        row = row.push(widget::space::horizontal());
         if let Some(first_role) = member.roles.first() {
-            let role_tone = if *first_role == "@oncall" {
+            let role_tone = if first_role == "owner" || first_role == "@oncall" {
                 Tone::Danger
             } else {
                 Tone::Muted
@@ -333,13 +297,13 @@ fn view_mention_popup<'a>(query: &str) -> Element<'a, Message> {
     }
 
     if count == 0 {
-        pop = pop.push(
-            widget::container(muted_caption(&format!(
-                "No matching people or roles for \"@{query}\""
-            )))
-            .padding([6, 10]),
-        );
+        let empty_msg = if members.is_empty() {
+            "No workspace members loaded yet".to_string()
+        } else {
+            format!("No matching members for \"@{query}\"")
+        };
+        pop = pop.push(widget::container(muted_caption(&empty_msg)).padding([6, 10]));
     }
 
-    popup_card(pop, Length::Fixed(430.0))
+    popup_card(pop, Length::Fixed(380.0))
 }

@@ -156,6 +156,29 @@ pub enum ComposerPopover {
     Emoji,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingSendStatus {
+    Sending,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingMessage {
+    pub local_id: EntityId,
+    pub workspace_id: EntityId,
+    pub channel_id: EntityId,
+    pub thread_id: Option<EntityId>,
+    pub body: String,
+    pub status: PendingSendStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteChannelTarget {
+    pub workspace_id: EntityId,
+    pub channel_id: EntityId,
+    pub channel_name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAnchor {
     Button,
@@ -246,7 +269,14 @@ pub enum Message {
     SetThemeMode(ThemeMode),
     SearchQueryChanged(String),
     SubmitSearch,
-    SearchResultsLoaded(Result<Vec<SearchHit>, String>),
+    SearchResultsLoaded {
+        query: String,
+        result: Result<Vec<SearchHit>, String>,
+    },
+    JumpToMessage {
+        channel_id: EntityId,
+        message_id: EntityId,
+    },
     BackToChannel,
     OpenProfile(String),
     BackToMembers,
@@ -258,6 +288,8 @@ pub enum Message {
     CloseSelfProfileMenu,
     SetPresence(PresenceStatus),
     ResizeSidebar(f32),
+    ToggleSidebar,
+    WindowResized(f32),
     ToggleVoice,
     DraftAction(text_editor::Action),
     ThreadDraftChanged(String),
@@ -266,7 +298,6 @@ pub enum Message {
     CloseComposerPopover,
     PickAttachmentFile,
     AttachmentUploaded(Result<(String, String), String>),
-    AttachDemoFile(String),
     RemoveAttachment(usize),
     HoverMessage(Option<EntityId>),
     OpenMessageMenu {
@@ -278,82 +309,52 @@ pub enum Message {
         message_id: EntityId,
         emoji: String,
     },
+    CopyMessageText(String),
     StartEditMessage {
         id: EntityId,
         body: String,
     },
     CancelEditMessage,
     DeleteMessage(EntityId),
-    DeleteActiveChannel,
+    ToggleChannelMenu,
+    CloseChannelMenu,
+    RequestDeleteActiveChannel,
+    CancelDeleteChannel,
+    ConfirmDeleteChannel,
+    ChannelDeleted {
+        workspace_id: EntityId,
+        channel_id: EntityId,
+        channel_name: String,
+        result: Result<(), String>,
+    },
     SendMessage,
+    MessageSendFinished {
+        local_id: EntityId,
+        result: Result<ChatMessage, String>,
+    },
+    EditMessageFinished {
+        channel_id: EntityId,
+        message_id: EntityId,
+        body: String,
+        result: Result<(), String>,
+    },
+    RetryPendingMessage(EntityId),
+    RestorePendingToDraft(EntityId),
+    DismissPendingMessage(EntityId),
     SendFinished(Result<(), String>),
-    CardActionClicked(String),
+    ExecuteCardAction {
+        workspace_id: EntityId,
+        entity_key: String,
+        action_id: String,
+        label: String,
+        expected_version: u64,
+    },
+    CardActionFinished {
+        label: String,
+        result: Result<(), String>,
+    },
     Gateway(u64, GatewayUpdate),
     CaptureScreenshot,
     ScreenshotCaptured(window::Screenshot),
     Error(String),
 }
-
-pub struct MemberProfile {
-    pub username: &'static str,
-    pub full_name: &'static str,
-    pub title: &'static str,
-    pub online: bool,
-    pub status_text: &'static str,
-    pub timezone: &'static str,
-    pub roles: &'static [&'static str],
-    pub is_bot: bool,
-}
-
-pub const MOCK_MEMBERS: &[MemberProfile] = &[
-    MemberProfile {
-        username: "alice",
-        full_name: "Alice K.",
-        title: "Staff Backend Engineer",
-        online: true,
-        status_text: "On-call · Watching payments rollout",
-        timezone: "UTC+4 (18:30 local)",
-        roles: &["@oncall", "@payments"],
-        is_bot: false,
-    },
-    MemberProfile {
-        username: "bob",
-        full_name: "Bob M.",
-        title: "SRE / Observability",
-        online: true,
-        status_text: "Reviewing Grafana alerts",
-        timezone: "UTC+1 (15:30 local)",
-        roles: &["@sre", "@backend"],
-        is_bot: false,
-    },
-    MemberProfile {
-        username: "ops-agent",
-        full_name: "Nyar Ops Agent",
-        title: "LLM Alert Triage & RCA Bot",
-        online: true,
-        status_text: "Monitoring #general & #ops-alerts",
-        timezone: "Always online",
-        roles: &["BOT", "@triage"],
-        is_bot: true,
-    },
-    MemberProfile {
-        username: "charlie",
-        full_name: "Charlie D.",
-        title: "Infrastructure Engineer",
-        online: false,
-        status_text: "Offline",
-        timezone: "UTC+0 (14:30 local)",
-        roles: &["@infra"],
-        is_bot: false,
-    },
-    MemberProfile {
-        username: "dave",
-        full_name: "Dave R.",
-        title: "Product Engineer",
-        online: false,
-        status_text: "In focus mode",
-        timezone: "UTC-5 (09:30 local)",
-        roles: &["@frontend"],
-        is_bot: false,
-    },
-];

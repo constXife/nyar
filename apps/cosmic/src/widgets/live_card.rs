@@ -112,41 +112,35 @@ pub fn view_full_live_card(entry: &CardEntry) -> Element<'_, Message> {
         })
         .collect();
 
-    let actions_row: Element<'_, Message> = if card.status == CardStatus::Failed {
-        widget::row::with_children(vec![
-            nyar_button(
-                "Ack",
-                BtnKind::Primary,
-                Message::CardActionClicked(format!("Ack {}", card.entity_key)),
-            ),
-            nyar_button(
-                "Rollback",
-                BtnKind::Danger,
-                Message::CardActionClicked(format!("Rollback {}", card.entity_key)),
-            ),
-            nyar_button(
-                "Silence 1h",
-                BtnKind::Subtle,
-                Message::CardActionClicked("Silence 1h".into()),
-            ),
-        ])
-        .spacing(8)
-        .into()
+    let actions_row: Element<'_, Message> = if card.actions.is_empty() {
+        muted_caption("No actions configured for this card.")
     } else {
-        widget::row::with_children(vec![
-            nyar_button(
-                "Promote 100%",
-                BtnKind::Primary,
-                Message::CardActionClicked(format!("Promote {}", card.entity_key)),
-            ),
-            nyar_button(
-                "Rollback",
-                BtnKind::Subtle,
-                Message::CardActionClicked(format!("Rollback {}", card.entity_key)),
-            ),
-        ])
-        .spacing(8)
-        .into()
+        let buttons: Vec<Element<'_, Message>> = card
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(idx, action)| {
+                let kind = if action.require_confirm {
+                    BtnKind::Danger
+                } else if idx == 0 {
+                    BtnKind::Primary
+                } else {
+                    BtnKind::Subtle
+                };
+                nyar_button(
+                    &action.label,
+                    kind,
+                    Message::ExecuteCardAction {
+                        workspace_id: card.workspace_id,
+                        entity_key: card.entity_key.clone(),
+                        action_id: action.id.clone(),
+                        label: action.label.clone(),
+                        expected_version: card.version,
+                    },
+                )
+            })
+            .collect();
+        widget::row::with_children(buttons).spacing(8).into()
     };
 
     let inner = widget::column::with_children(vec![
