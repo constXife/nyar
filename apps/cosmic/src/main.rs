@@ -1086,10 +1086,27 @@ impl cosmic::Application for App {
                 }
                 self.context_menu = None;
                 self.toast = None;
-                return Task::batch(vec![
+                let mut tasks = vec![
                     self.fetch_messages_task(channel_id),
                     self.scroll_sidebar_to_channel_task(channel_id),
-                ]);
+                ];
+                if let Some(ws_id) = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .and_then(|w| w.id)
+                {
+                    let seq = self.state.active_messages().len() as u64;
+                    if seq > 0 {
+                        let client = self.client.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                let _ = client.mark_channel_read(ws_id, channel_id, seq).await;
+                            },
+                            |()| cosmic::Action::App(Message::Noop),
+                        ));
+                    }
+                }
+                return Task::batch(tasks);
             }
             Message::OpenCardRoom {
                 channel_id,
@@ -1379,11 +1396,17 @@ impl cosmic::Application for App {
                         if bytes.len() > 2 * 1024 * 1024 {
                             return Err("Avatar image exceeds 2 MB limit".to_string());
                         }
-                        let sha256 = client
-                            .upload_blob(ws_id, bytes.clone())
+                        let filename = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("avatar.png")
+                            .to_string();
+                        let mime = infer_mime_from_path(&path);
+                        let att = client
+                            .upload_attachment(ws_id, None, filename, mime, bytes.clone(), false)
                             .await
                             .map_err(|e| format!("Avatar upload failed: {e}"))?;
-                        Ok((sha256, bytes))
+                        Ok((att.sha256, bytes))
                     },
                     |res| cosmic::Action::App(Message::AvatarUploaded(res)),
                 );
@@ -2155,6 +2178,7 @@ impl cosmic::Application for App {
                     return Task::none();
                 };
                 let client = self.client.clone();
+                let active_channel_id = self.state.active_channel_id;
                 return Task::perform(
                     async move {
                         let dialog = cosmic::dialog::file_chooser::open::Dialog::new();
@@ -2171,17 +2195,25 @@ impl cosmic::Application for App {
                             .and_then(|n| n.to_str())
                             .unwrap_or("attachment")
                             .to_string();
+                        let mime = infer_mime_from_path(&path);
                         let bytes = tokio::fs::read(&path)
                             .await
                             .map_err(|e| format!("Failed to read file: {e}"))?;
                         if bytes.len() > 10 * 1024 * 1024 {
                             return Err("File exceeds 10 MB limit".to_string());
                         }
-                        let sha256 = client
-                            .upload_blob(ws_id, bytes)
+                        let att = client
+                            .upload_attachment(
+                                ws_id,
+                                active_channel_id,
+                                name.clone(),
+                                mime,
+                                bytes,
+                                false,
+                            )
                             .await
                             .map_err(|e| format!("Upload failed: {e}"))?;
-                        Ok((name, sha256))
+                        Ok((name, att.sha256))
                     },
                     |res| cosmic::Action::App(Message::AttachmentUploaded(res)),
                 );
@@ -2434,6 +2466,7 @@ impl cosmic::Application for App {
             Message::SendFinished(Err(err)) | Message::Error(err) => {
                 self.last_error = Some(err);
             }
+            Message::Noop => {}
             Message::SendFinished(Ok(())) => {
                 self.last_error = None;
             }
@@ -2997,12 +3030,42 @@ impl App {
         }
         let client = self.client.clone();
         let query_for_cb = q.clone();
+        let fallback_ch_id = self
+            .state
+            .active_channel_id
+            .or_else(|| self.state.channels.first().map(|c| c.id));
         Task::perform(
             async move {
-                client
+                let mut page = client
                     .search(ws_id, &q, sort, SEARCH_PAGE_SIZE, offset)
                     .await
-                    .map_err(|e| humanize_client_error(&e))
+                    .map_err(|e| humanize_client_error(&e))?;
+                if offset == 0
+                    && let Ok(files) = client.search_attachments(ws_id, &q, 10).await
+                {
+                    for att in files {
+                        let Some(ch_id) = att.channel_id.or(fallback_ch_id) else {
+                            continue;
+                        };
+                        let kb = att.size_bytes.div_ceil(1024).max(1);
+                        page.hits.push(nyar_core::SearchHit {
+                            id: att.id,
+                            kind: nyar_core::SearchHitKind::Message,
+                            workspace_id: att.workspace_id,
+                            channel_id: ch_id,
+                            channel_name: "files".to_string(),
+                            author_name: att.uploader_key,
+                            author_is_app: false,
+                            app_category: None,
+                            entity_key: None,
+                            snippet: format!("📎 {} ({kb} KB)", att.filename),
+                            created_at: att.created_at,
+                            from_local_cache: false,
+                        });
+                        page.total += 1;
+                    }
+                }
+                Ok(page)
             },
             move |result| {
                 cosmic::Action::App(Message::SearchResultsLoaded {
@@ -4408,6 +4471,27 @@ fn save_screenshot_png(
     let mut writer = encoder.write_header()?;
     writer.write_image_data(&shot.rgba)?;
     Ok(())
+}
+
+fn infer_mime_from_path(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "log") => "text/plain",
+        Some("md") => "text/markdown",
+        Some("json") => "application/json",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
 }
 
 #[cfg(test)]

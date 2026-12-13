@@ -91,6 +91,11 @@ pub trait Authorizer: Send + Sync {
         required_perm: u64,
         channel_id: Option<EntityId>,
     ) -> bool;
+
+    /// Optional cache-invalidation hook invoked after RBAC mutations (role changes, overrides,
+    /// member additions/removals). Single-node `DbAuthorizer` uses the default no-op; Cloud
+    /// `CachedAuthorizer` evicts local entries and broadcasts invalidation via NATS.
+    async fn invalidate_workspace(&self, _workspace_id: EntityId) {}
 }
 
 /// Production-ready fail-closed auth provider backed by `AuthStore` (`nyar_sess_*` + `nyar_app_*`).

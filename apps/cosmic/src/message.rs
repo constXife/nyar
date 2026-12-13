@@ -421,4 +421,5 @@ pub enum Message {
     CaptureScreenshot,
     ScreenshotCaptured(window::Screenshot),
     Error(String),
+    Noop,
 }

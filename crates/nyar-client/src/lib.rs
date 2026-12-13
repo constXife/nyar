@@ -668,6 +668,22 @@ impl NyarClient {
         Ok(resp.bytes().await?.to_vec())
     }
 
+    pub async fn download_attachment(
+        &self,
+        workspace_id: EntityId,
+        attachment_id: EntityId,
+    ) -> Result<Vec<u8>, ClientError> {
+        let resp = self
+            .auth(self.http.get(format!(
+                "{}/v1/workspaces/{workspace_id}/attachments/{attachment_id}/download",
+                self.base_url
+            )))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+
     pub async fn list_cards(&self, workspace_id: EntityId) -> Result<Vec<LiveCard>, ClientError> {
         let resp = self
             .auth(self.http.get(format!(

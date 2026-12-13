@@ -552,6 +552,10 @@ pub fn router(services: ServerServices) -> Router {
             axum::routing::delete(delete_attachment),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/attachments/{attachment_id}/download",
+            get(download_attachment),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/blobs/init",
             post(init_blob_upload),
         )
@@ -1369,8 +1373,9 @@ async fn add_workspace_member(
         .rbac
         .assign_role(ws_id, user.id, member_role.id)
         .await
-        .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.services.authorizer.invalidate_workspace(ws_id).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn is_valid_sha256(s: &str) -> bool {
@@ -1547,13 +1552,14 @@ async fn upsert_role(
     if role.name.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    state
+    let saved = state
         .services
         .rbac
         .upsert_role(role)
         .await
-        .map(|saved| (StatusCode::CREATED, Json(saved)))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.services.authorizer.invalidate_workspace(ws_id).await;
+    Ok((StatusCode::CREATED, Json(saved)))
 }
 
 async fn assign_member_role(
@@ -1574,8 +1580,9 @@ async fn assign_member_role(
             EntityId::from_uuid(role_id),
         )
         .await
-        .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.services.authorizer.invalidate_workspace(ws_id).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn revoke_member_role(
@@ -1596,8 +1603,9 @@ async fn revoke_member_role(
             EntityId::from_uuid(role_id),
         )
         .await
-        .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.services.authorizer.invalidate_workspace(ws_id).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn upsert_channel_override(
@@ -1631,8 +1639,9 @@ async fn upsert_channel_override(
             deny: req.deny,
         })
         .await
-        .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.services.authorizer.invalidate_workspace(ws_id).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_channels(
@@ -2355,6 +2364,7 @@ async fn remove_workspace_member(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if removed {
+        state.services.authorizer.invalidate_workspace(ws_id).await;
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(StatusCode::NOT_FOUND)
@@ -2447,10 +2457,74 @@ async fn accept_workspace_invite(
         .rbac
         .assign_role(invite.workspace_id, user_id, member_role.id)
         .await;
+    state
+        .services
+        .authorizer
+        .invalidate_workspace(invite.workspace_id)
+        .await;
 
     Ok(Json(AcceptInviteResponse {
         workspace_id: invite.workspace_id,
     }))
+}
+
+async fn download_attachment(
+    headers: HeaderMap,
+    Path((workspace_id, attachment_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>,
+) -> Result<Response, StatusCode> {
+    let ws_id = EntityId::from_uuid(workspace_id);
+    let att_id = EntityId::from_uuid(attachment_id);
+    let Some(att) = state
+        .services
+        .attachments
+        .get_attachment(ws_id, att_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if att.status != AttachmentStatus::Ready {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    // Enforce channel-level VIEW_CHANNEL permission for private channels.
+    state
+        .authorize(&headers, ws_id, Permissions::VIEW_CHANNEL, att.channel_id)
+        .await?;
+
+    match state
+        .services
+        .blobs
+        .download_redirect_url(ws_id, &att.sha256)
+        .await
+    {
+        Ok(Some(url)) => return Ok(Redirect::temporary(&url).into_response()),
+        Ok(None) => {}
+        Err(BlobError::InvalidDigest) => return Err(StatusCode::BAD_REQUEST),
+        Err(BlobError::SizeExceeded { .. } | BlobError::DigestMismatch { .. }) => {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Err(BlobError::Io(_)) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+    match state.services.blobs.get(ws_id, &att.sha256).await {
+        Ok(Some(bytes)) => {
+            let mut resp = Bytes::from(bytes).into_response();
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            if let Ok(ct) = HeaderValue::from_str(&att.mime_type) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            Ok(resp)
+        }
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(BlobError::InvalidDigest) => Err(StatusCode::BAD_REQUEST),
+        Err(BlobError::SizeExceeded { .. } | BlobError::DigestMismatch { .. }) => {
+            Err(StatusCode::BAD_REQUEST)
+        }
+        Err(BlobError::Io(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 async fn delete_attachment(
@@ -4977,7 +5051,7 @@ mod tests {
         assert_eq!(cursors.len(), 1);
         assert_eq!(cursors[0].last_read_seq, 42);
 
-        // Upload + delete attachment -> physical blob must be GC'd
+        // Upload + download via channel-scoped /attachments/{id}/download + delete attachment -> physical blob must be GC'd
         let data = b"ephemeral-report".to_vec();
         let sha = nyar_crypto::sha256_hex(&data);
         let init: InitUploadResponse = http
@@ -5017,6 +5091,22 @@ mod tests {
         .unwrap()
         .error_for_status()
         .unwrap();
+
+        let dl_att = http
+            .get(format!(
+                "http://{addr}/v1/workspaces/{ws_id}/attachments/{}/download",
+                init.attachment.id
+            ))
+            .bearer_auth(&owner_resp.access_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(dl_att.as_ref(), b"ephemeral-report");
 
         let del_resp = http
             .delete(format!(
