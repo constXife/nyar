@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use cosmic::iced::widget::text_editor;
 use cosmic::iced::window;
-use nyar_client::{AuthProvidersInfo, AuthSessionResponse, GatewayUpdate, WorkspaceMemberInfo};
+use nyar_client::{
+    AuthProvidersInfo, AuthSessionResponse, GatewayUpdate, SessionInfo, WorkspaceMemberInfo,
+};
 use nyar_core::{Channel, EntityId, LiveCard, Message as ChatMessage, SearchHit, Workspace};
 use nyar_protocol::ReactionSummary;
 
@@ -105,10 +107,17 @@ pub fn default_workspaces() -> Vec<WorkspaceProfile> {
     }]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Nyar,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CenterView {
     Channel,
     Search,
+    Settings,
     Thread {
         thread_id: Option<EntityId>,
         title: String,
@@ -200,6 +209,11 @@ pub enum Message {
     },
     SendThreadReply,
     ToggleSearch,
+    OpenSettings,
+    SessionsLoaded(Result<Vec<SessionInfo>, String>),
+    RevokeSession(EntityId),
+    RevokeOtherSessions,
+    SetThemeMode(ThemeMode),
     SearchQueryChanged(String),
     SubmitSearch,
     SearchResultsLoaded(Result<Vec<SearchHit>, String>),

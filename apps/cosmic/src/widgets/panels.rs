@@ -182,11 +182,7 @@ pub fn view_workspace_rail<'a>(
         Some(Message::CloseSelfProfileMenu),
     );
 
-    let settings_btn = rail_svg_button(
-        SVG_GEAR,
-        false,
-        Message::CardActionClicked(format!("Workspace settings ({})", active_ws.name)),
-    );
+    let settings_btn = rail_svg_button(SVG_GEAR, false, Message::OpenSettings);
 
     let rail_col = widget::column::with_children(vec![
         ws_col.into(),
@@ -470,7 +466,7 @@ pub fn view_sidebar<'a>(
     let all_cards = state.all_cards();
     let active_thread_key = match center_view {
         CenterView::Thread { entity_key, .. } => entity_key.as_deref(),
-        CenterView::Channel | CenterView::Search => None,
+        CenterView::Channel | CenterView::Search | CenterView::Settings => None,
     };
 
     for ch in &state.channels {

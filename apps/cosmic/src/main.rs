@@ -22,7 +22,7 @@ use cosmic::iced::{
 use cosmic::widget;
 use cosmic::{Element, executor};
 use futures_util::SinkExt;
-use nyar_client::{GatewayUpdate, NyarClient, WorkspaceMemberInfo};
+use nyar_client::{GatewayUpdate, NyarClient, SessionInfo, WorkspaceMemberInfo};
 use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
 use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent, SearchHit};
 use nyar_protocol::{
@@ -33,7 +33,7 @@ use nyar_ui_core::{AppState, ConnectionState, Tone};
 
 use crate::message::{
     AuthMode, CenterView, ComposerPopover, Flags, MenuAnchor, Message, RailTab, RightView,
-    WorkspaceProfile, default_workspaces,
+    ThemeMode, WorkspaceProfile, default_workspaces,
 };
 use crate::widgets::composer::{active_mention_query, view_composer};
 use crate::widgets::live_card::{view_compact_card_chip, view_full_live_card};
@@ -138,6 +138,9 @@ struct App {
     search_query: String,
     search_results: Vec<SearchHit>,
     search_loading: bool,
+    theme_mode: ThemeMode,
+    active_sessions: Vec<SessionInfo>,
+    sessions_loading: bool,
     hovered_message_id: Option<EntityId>,
     context_menu: Option<(EntityId, MenuAnchor)>,
     reactions_by_message: HashMap<EntityId, Vec<(String, u32, bool)>>,
@@ -220,6 +223,9 @@ impl cosmic::Application for App {
                 search_query: String::new(),
                 search_results: Vec::new(),
                 search_loading: false,
+                theme_mode: ThemeMode::System,
+                active_sessions: Vec::new(),
+                sessions_loading: false,
                 hovered_message_id: None,
                 context_menu: None,
                 reactions_by_message: HashMap::new(),
@@ -848,6 +854,58 @@ impl cosmic::Application for App {
                     self.composer_popover = ComposerPopover::None;
                 }
             }
+            Message::OpenSettings => {
+                self.center_view = CenterView::Settings;
+                self.self_profile_menu_open = false;
+                self.context_menu = None;
+                self.sessions_loading = true;
+                let client = self.client.clone();
+                return Task::perform(
+                    async move { client.list_sessions().await.map_err(|e| e.to_string()) },
+                    |res| cosmic::Action::App(Message::SessionsLoaded(res)),
+                );
+            }
+            Message::SessionsLoaded(Ok(sessions)) => {
+                self.sessions_loading = false;
+                self.active_sessions = sessions;
+            }
+            Message::SessionsLoaded(Err(err)) => {
+                self.sessions_loading = false;
+                self.last_error = Some(format!("Failed to load sessions: {err}"));
+            }
+            Message::RevokeSession(session_id) => {
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .revoke_session(session_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        client.list_sessions().await.map_err(|e| e.to_string())
+                    },
+                    |res| cosmic::Action::App(Message::SessionsLoaded(res)),
+                );
+            }
+            Message::RevokeOtherSessions => {
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        let _ = client
+                            .revoke_other_sessions()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        client.list_sessions().await.map_err(|e| e.to_string())
+                    },
+                    |res| cosmic::Action::App(Message::SessionsLoaded(res)),
+                );
+            }
+            Message::SetThemeMode(mode) => {
+                self.theme_mode = mode;
+                self.toast = Some(match mode {
+                    ThemeMode::System => "Theme set to System (OS Native)".into(),
+                    ThemeMode::Nyar => "Theme set to Nyar Brand (#7C6AF7)".into(),
+                });
+            }
             Message::SearchQueryChanged(q) => {
                 self.search_query = q;
             }
@@ -1405,6 +1463,7 @@ impl App {
         let inner = match &self.center_view {
             CenterView::Channel => self.view_channel_center(),
             CenterView::Search => self.view_search_center(),
+            CenterView::Settings => self.view_settings_center(),
             CenterView::Thread {
                 thread_id,
                 title,
@@ -1759,6 +1818,141 @@ impl App {
         .height(Length::Fill)
         .padding([0, 22])
         .into()
+    }
+
+    fn view_settings_center(&self) -> Element<'_, Message> {
+        let header = widget::row::with_children(vec![
+            nyar_button("← Back", BtnKind::Subtle, Message::BackToChannel),
+            widget::text::title3("Settings & Active Devices").into(),
+            widget::space::horizontal().into(),
+            nyar_button("Refresh", BtnKind::Subtle, Message::OpenSettings),
+        ])
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        let theme_section = widget::container(
+            widget::column::with_children(vec![
+                muted_caption("APPEARANCE"),
+                widget::row::with_children(vec![
+                    nyar_button(
+                        "System (OS Native)",
+                        if self.theme_mode == ThemeMode::System {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Subtle
+                        },
+                        Message::SetThemeMode(ThemeMode::System),
+                    ),
+                    nyar_button(
+                        "Nyar Brand",
+                        if self.theme_mode == ThemeMode::Nyar {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Subtle
+                        },
+                        Message::SetThemeMode(ThemeMode::Nyar),
+                    ),
+                ])
+                .spacing(8)
+                .into(),
+                muted_caption(
+                    "System inherits your OS accent and surfaces; Nyar Brand uses Indigo #7C6AF7.",
+                ),
+            ])
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(14)
+        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md));
+
+        let mut sessions_col = widget::column::with_capacity(self.active_sessions.len() + 4)
+            .spacing(8)
+            .push(
+                widget::row::with_children(vec![
+                    muted_caption("ACTIVE SESSIONS & DEVICES"),
+                    widget::space::horizontal().into(),
+                    nyar_button(
+                        "Sign out other devices",
+                        BtnKind::Danger,
+                        Message::RevokeOtherSessions,
+                    ),
+                ])
+                .align_y(Alignment::Center),
+            );
+
+        if self.sessions_loading {
+            sessions_col = sessions_col.push(muted_caption("Loading active sessions..."));
+        } else if self.active_sessions.is_empty() {
+            sessions_col = sessions_col.push(muted_caption(
+                "No persisted sessions (dev/demo mode or signed out).",
+            ));
+        } else {
+            for s in &self.active_sessions {
+                let title = s
+                    .device_name
+                    .as_deref()
+                    .or(s.user_agent.as_deref())
+                    .unwrap_or("Unknown device");
+                let mut meta_parts = Vec::new();
+                if let Some(ref ip) = s.ip_address {
+                    meta_parts.push(ip.clone());
+                }
+                if let Some(ref loc) = s.location {
+                    meta_parts.push(loc.clone());
+                }
+                meta_parts.push(format!(
+                    "Last seen {}",
+                    s.last_seen_at.format("%Y-%m-%d %H:%M")
+                ));
+                let meta_line = meta_parts.join(" · ");
+
+                let mut top_row = widget::row::with_children(vec![
+                    widget::text::body(title.to_string()).size(15).into(),
+                ])
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if s.is_current {
+                    top_row = top_row.push(tone_pill("Current", Tone::Success));
+                }
+                top_row = top_row.push(widget::space::horizontal());
+                if !s.is_current {
+                    top_row = top_row.push(nyar_button(
+                        "Revoke",
+                        BtnKind::Danger,
+                        Message::RevokeSession(s.id),
+                    ));
+                }
+
+                let card = widget::container(
+                    widget::column::with_children(vec![top_row.into(), muted_caption(&meta_line)])
+                        .spacing(4),
+                )
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm));
+                sessions_col = sessions_col.push(card);
+            }
+        }
+
+        let mut content = widget::column::with_children(vec![
+            header.into(),
+            h_hairline(),
+            theme_section.into(),
+            h_hairline(),
+            widget::scrollable(sessions_col).height(Length::Fill).into(),
+        ])
+        .spacing(12);
+
+        if let Some(ref toast) = self.toast {
+            content = content.push(tone_caption(toast, Tone::Brand));
+        }
+
+        widget::container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([0, 22])
+            .into()
     }
 
     fn view_thread_center(
