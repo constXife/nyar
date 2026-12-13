@@ -1,11 +1,9 @@
-use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use chacha20poly1305::aead::rand_core::RngCore;
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use hmac::{Hmac, Mac};
+use chacha20poly1305::aead::{Aead, Generate, KeyInit};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -47,13 +45,13 @@ impl SecretKey {
     }
 
     pub fn generate() -> Self {
-        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let key = Key::generate();
         Self(key.into())
     }
 
     pub fn encrypt_string(&self, plaintext: &str) -> Result<String, CryptoError> {
         let cipher = XChaCha20Poly1305::new((&self.0).into());
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let nonce = XNonce::generate();
         let ciphertext = cipher
             .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|_| CryptoError::EncryptFailed)?;
@@ -75,9 +73,13 @@ impl SecretKey {
         }
 
         let (nonce_bytes, ciphertext) = combined.split_at(NONCE_LEN);
+        let nonce_arr: [u8; NONCE_LEN] = nonce_bytes
+            .try_into()
+            .map_err(|_| CryptoError::InvalidFormat)?;
+        let nonce = XNonce::from(nonce_arr);
         let cipher = XChaCha20Poly1305::new((&self.0).into());
         let plaintext = cipher
-            .decrypt(XNonce::from_slice(nonce_bytes), ciphertext)
+            .decrypt(&nonce, ciphertext)
             .map_err(|_| CryptoError::DecryptFailed)?;
 
         String::from_utf8(plaintext).map_err(|_| CryptoError::DecryptFailed)
@@ -95,7 +97,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Computes a lowercase hex HMAC-SHA256 signature for outbound webhooks and `ActionCallback`s.
 pub fn sign_hmac_sha256(secret: &[u8], payload: &[u8]) -> String {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
+    let mut mac =
+        <HmacSha256 as HmacKeyInit>::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(payload);
     hex::encode(mac.finalize().into_bytes())
 }
@@ -105,7 +108,8 @@ pub fn verify_hmac_sha256(secret: &[u8], payload: &[u8], signature_hex: &str) ->
     let Ok(sig_bytes) = hex::decode(signature_hex.trim()) else {
         return false;
     };
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
+    let mut mac =
+        <HmacSha256 as HmacKeyInit>::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(payload);
     mac.verify_slice(&sig_bytes).is_ok()
 }
@@ -113,8 +117,7 @@ pub fn verify_hmac_sha256(secret: &[u8], payload: &[u8], signature_hex: &str) ->
 /// Generates a 256-bit CSPRNG opaque bearer token with the given prefix (e.g. `nyar_sess_`).
 /// Only the SHA-256 hash (`sha256_hex`) should ever be persisted in the database.
 pub fn generate_prefixed_token(prefix: &str) -> String {
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    let bytes: [u8; 32] = Key::generate().into();
     format!("{prefix}{}", hex::encode(bytes))
 }
 
@@ -125,9 +128,8 @@ pub fn hash_password(password: &str) -> Result<String, CryptoError> {
     if !(10..=128).contains(&len) {
         return Err(CryptoError::InvalidPasswordLength);
     }
-    let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|_| CryptoError::PasswordHashFailed)
 }

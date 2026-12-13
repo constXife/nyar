@@ -17,7 +17,7 @@ nyar-client-sqlite = { path = "../../crates/nyar-client-sqlite" }
 nyar-core = { path = "../../crates/nyar-core" }
 nyar-protocol = { path = "../../crates/nyar-protocol" }
 nyar-ui-core = { path = "../../crates/nyar-ui-core" }
-png = "0.17"
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["fs", "io-util", "net", "rt-multi-thread", "sync", "time"] }

@@ -33,25 +33,25 @@ nyar-client = { path = "crates/nyar-client" }
 nyar-client-sqlite = { path = "crates/nyar-client-sqlite" }
 nyar-ui-core = { path = "crates/nyar-ui-core" }
 
-argon2 = "0.5"
+argon2 = "0.6"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
-chacha20poly1305 = { version = "0.10", features = ["rand_core"] }
+base64 = "0.23"
+chacha20poly1305 = { version = "0.11", features = ["getrandom"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 hex = "0.4"
-hmac = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
+hmac = "0.13"
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "form", "rustls"] }
+rusqlite = { version = "0.39", features = ["bundled-sqlcipher"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono"] }
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7", "serde"] }
