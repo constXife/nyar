@@ -443,6 +443,23 @@ impl ChatStore for SqliteStore {
             .map_err(|e| DbError::Internal(e.to_string()))?;
         let plaintext_body = message.content.as_plaintext().map(ToOwned::to_owned);
 
+        if let Some(tid) = message.thread_id {
+            let parent_json =
+                serde_json::json!({ "type": "message", "message_id": tid }).to_string();
+            sqlx::query(
+                "INSERT OR IGNORE INTO threads (id, workspace_id, channel_id, parent_json, archived, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            )
+            .bind(tid.to_string())
+            .bind(message.workspace_id.to_string())
+            .bind(message.channel_id.to_string())
+            .bind(parent_json)
+            .bind(message.created_at.to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        }
+
         sqlx::query(
             "INSERT INTO messages
                 (id, workspace_id, channel_id, thread_id, author_key, author_name, author_json, content_json, plaintext_body, client_nonce, created_at)

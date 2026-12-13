@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use cosmic::iced::widget::text_editor;
 use cosmic::iced::window;
 use nyar_client::{AuthProvidersInfo, AuthSessionResponse, GatewayUpdate};
-use nyar_core::{Channel, EntityId, LiveCard, Message as ChatMessage, Workspace};
+use nyar_core::{Channel, EntityId, LiveCard, Message as ChatMessage, SearchHit, Workspace};
 use nyar_protocol::ReactionSummary;
 
 #[derive(Clone, Debug)]
@@ -108,7 +108,9 @@ pub fn default_workspaces() -> Vec<WorkspaceProfile> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CenterView {
     Channel,
+    Search,
     Thread {
+        thread_id: Option<EntityId>,
         title: String,
         entity_key: Option<String>,
     },
@@ -184,7 +186,15 @@ pub enum Message {
         entity_key: String,
         title: String,
     },
-    OpenMessageThread(String),
+    OpenMessageThread {
+        thread_id: EntityId,
+        title: String,
+    },
+    SendThreadReply,
+    ToggleSearch,
+    SearchQueryChanged(String),
+    SubmitSearch,
+    SearchResultsLoaded(Result<Vec<SearchHit>, String>),
     BackToChannel,
     OpenProfile(String),
     BackToMembers,
@@ -202,6 +212,8 @@ pub enum Message {
     InsertDraftSnippet(String),
     ToggleComposerPopover(ComposerPopover),
     CloseComposerPopover,
+    PickAttachmentFile,
+    AttachmentUploaded(Result<(String, String), String>),
     AttachDemoFile(String),
     RemoveAttachment(usize),
     HoverMessage(Option<EntityId>),

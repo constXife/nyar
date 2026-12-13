@@ -16,13 +16,15 @@ use std::time::Duration;
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::core::layout::Limits;
 use cosmic::iced::widget::text_editor;
-use cosmic::iced::{Alignment, Background, Color, Length, Size, stream, window};
+use cosmic::iced::{
+    Alignment, Background, Color, Length, Size, Subscription, keyboard, stream, window,
+};
 use cosmic::widget;
 use cosmic::{Element, executor};
 use futures_util::SinkExt;
 use nyar_client::{GatewayUpdate, NyarClient};
 use nyar_client_sqlite::{WorkspaceCachePolicy, WorkspaceLocalCache};
-use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent};
+use nyar_core::{ActorRef, ChannelKind, EntityId, MessageContent, SearchHit};
 use nyar_protocol::{
     CreateChannelRequest, CreateWorkspaceRequest, EditMessageRequest, GatewayEvent,
     SendMessageRequest,
@@ -130,7 +132,10 @@ struct App {
     draft_content: text_editor::Content,
     editing_message_id: Option<EntityId>,
     composer_popover: ComposerPopover,
-    attachments: Vec<String>,
+    attachments: Vec<(String, Option<String>)>,
+    search_query: String,
+    search_results: Vec<SearchHit>,
+    search_loading: bool,
     hovered_message_id: Option<EntityId>,
     context_menu: Option<(EntityId, MenuAnchor)>,
     reactions_by_message: HashMap<EntityId, Vec<(String, u32, bool)>>,
@@ -167,6 +172,7 @@ impl cosmic::Application for App {
 
         let center_view = match flags.initial_thread_key {
             Some(key) => CenterView::Thread {
+                thread_id: None,
                 title: key.clone(),
                 entity_key: Some(key),
             },
@@ -207,6 +213,9 @@ impl cosmic::Application for App {
                 editing_message_id: None,
                 composer_popover: ComposerPopover::None,
                 attachments: Vec::new(),
+                search_query: String::new(),
+                search_results: Vec::new(),
+                search_loading: false,
                 hovered_message_id: None,
                 context_menu: None,
                 reactions_by_message: HashMap::new(),
@@ -676,6 +685,7 @@ impl cosmic::Application for App {
             } => {
                 self.state.select_channel(channel_id);
                 self.center_view = CenterView::Thread {
+                    thread_id: None,
                     title,
                     entity_key: Some(entity_key),
                 };
@@ -683,12 +693,103 @@ impl cosmic::Application for App {
                 self.toast = None;
                 return self.fetch_messages_task(channel_id);
             }
-            Message::OpenMessageThread(title) => {
+            Message::OpenMessageThread { thread_id, title } => {
                 self.context_menu = None;
+                self.thread_draft.clear();
                 self.center_view = CenterView::Thread {
+                    thread_id: Some(thread_id),
                     title,
                     entity_key: None,
                 };
+            }
+            Message::SendThreadReply => {
+                let body = self.thread_draft.trim().to_string();
+                let CenterView::Thread {
+                    thread_id: Some(tid),
+                    ..
+                } = &self.center_view
+                else {
+                    return Task::none();
+                };
+                let tid = *tid;
+                let Some(ch) = self.state.active_channel() else {
+                    return Task::none();
+                };
+                if body.is_empty() {
+                    return Task::none();
+                }
+                let workspace_id = ch.workspace_id;
+                let channel_id = ch.id;
+                self.thread_draft.clear();
+                let client = self.client.clone();
+                let author = self.state.username.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .send_message(
+                                workspace_id,
+                                channel_id,
+                                SendMessageRequest {
+                                    author: ActorRef::ephemeral_user(author),
+                                    content: MessageContent::plaintext(body),
+                                    thread_id: Some(tid),
+                                    client_nonce: Some(EntityId::now().to_string()),
+                                },
+                            )
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
+                    |res| cosmic::Action::App(Message::SendFinished(res)),
+                );
+            }
+            Message::ToggleSearch => {
+                if self.show_login {
+                    return Task::none();
+                }
+                if self.center_view == CenterView::Search {
+                    self.center_view = CenterView::Channel;
+                } else {
+                    self.center_view = CenterView::Search;
+                    self.context_menu = None;
+                    self.composer_popover = ComposerPopover::None;
+                }
+            }
+            Message::SearchQueryChanged(q) => {
+                self.search_query = q;
+            }
+            Message::SubmitSearch => {
+                let q = self.search_query.trim().to_string();
+                if q.is_empty() {
+                    self.search_results.clear();
+                    return Task::none();
+                }
+                let Some(ws_id) = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .and_then(|w| w.id)
+                else {
+                    return Task::none();
+                };
+                self.search_loading = true;
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        client
+                            .search_messages(ws_id, &q, 25)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    |res| cosmic::Action::App(Message::SearchResultsLoaded(res)),
+                );
+            }
+            Message::SearchResultsLoaded(Ok(hits)) => {
+                self.search_loading = false;
+                self.search_results = hits;
+            }
+            Message::SearchResultsLoaded(Err(err)) => {
+                self.search_loading = false;
+                self.last_error = Some(format!("Search failed: {err}"));
             }
             Message::BackToChannel => {
                 self.center_view = CenterView::Channel;
@@ -894,9 +995,56 @@ impl cosmic::Application for App {
             Message::CloseComposerPopover => {
                 self.composer_popover = ComposerPopover::None;
             }
+            Message::PickAttachmentFile => {
+                self.composer_popover = ComposerPopover::None;
+                let Some(ws_id) = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .and_then(|w| w.id)
+                else {
+                    return Task::none();
+                };
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        let dialog = cosmic::dialog::file_chooser::open::Dialog::new();
+                        let resp = dialog
+                            .open_file()
+                            .await
+                            .map_err(|e| format!("File chooser cancelled: {e}"))?;
+                        let url = resp.url();
+                        let path = url
+                            .to_file_path()
+                            .map_err(|()| "Selected item is not a local file".to_string())?;
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("attachment")
+                            .to_string();
+                        let bytes = tokio::fs::read(&path)
+                            .await
+                            .map_err(|e| format!("Failed to read file: {e}"))?;
+                        if bytes.len() > 10 * 1024 * 1024 {
+                            return Err("File exceeds 10 MB limit".to_string());
+                        }
+                        let sha256 = client
+                            .upload_blob(ws_id, bytes)
+                            .await
+                            .map_err(|e| format!("Upload failed: {e}"))?;
+                        Ok((name, sha256))
+                    },
+                    |res| cosmic::Action::App(Message::AttachmentUploaded(res)),
+                );
+            }
+            Message::AttachmentUploaded(Ok((name, sha256))) => {
+                self.attachments.push((name, Some(sha256)));
+            }
+            Message::AttachmentUploaded(Err(err)) => {
+                self.last_error = Some(err);
+            }
             Message::AttachDemoFile(name) => {
                 self.composer_popover = ComposerPopover::None;
-                self.attachments.push(name);
+                self.attachments.push((name, None));
             }
             Message::RemoveAttachment(idx) => {
                 if idx < self.attachments.len() {
@@ -908,12 +1056,28 @@ impl cosmic::Application for App {
                 self.toast = Some(format!("Action triggered: {label} (mockup)"));
             }
             Message::SendMessage => {
-                let body = self.draft_text().trim().to_string();
+                let mut body = self.draft_text().trim().to_string();
                 let Some(channel) = self.state.active_channel() else {
                     return Task::none();
                 };
                 let workspace_id = channel.workspace_id;
                 let channel_id = channel.id;
+                if !self.attachments.is_empty() {
+                    let attach_lines: Vec<String> = self
+                        .attachments
+                        .iter()
+                        .map(|(name, sha)| match sha {
+                            Some(digest) => {
+                                format!("📎 [{name}](/v1/workspaces/{workspace_id}/blobs/{digest})")
+                            }
+                            None => format!("📎 {name}"),
+                        })
+                        .collect();
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    body.push_str(&attach_lines.join("\n"));
+                }
                 if body.is_empty() {
                     return Task::none();
                 }
@@ -1034,6 +1198,20 @@ impl cosmic::Application for App {
         Task::none()
     }
 
+    fn subscription(&self) -> Subscription<Self::Message> {
+        cosmic::iced::event::listen_with(|event, _status, _id| {
+            if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key, modifiers, ..
+            }) = event
+                && modifiers.command()
+                && matches!(key, keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("k"))
+            {
+                return Some(Message::ToggleSearch);
+            }
+            None
+        })
+    }
+
     fn view(&self) -> Element<'_, Self::Message> {
         if self.show_login {
             return view_login_screen(&self.login_form);
@@ -1129,9 +1307,12 @@ impl App {
     fn view_center(&self) -> Element<'_, Message> {
         let inner = match &self.center_view {
             CenterView::Channel => self.view_channel_center(),
-            CenterView::Thread { title, entity_key } => {
-                self.view_thread_center(title, entity_key.as_deref())
-            }
+            CenterView::Search => self.view_search_center(),
+            CenterView::Thread {
+                thread_id,
+                title,
+                entity_key,
+            } => self.view_thread_center(*thread_id, title, entity_key.as_deref()),
         };
 
         widget::container(inner)
@@ -1307,16 +1488,18 @@ impl App {
             col = col.push(widget::container(tone_caption(toast, Tone::Brand)).padding([0, 18]));
         }
 
-        let mut msg_col = widget::column::with_capacity(self.state.active_messages().len() + 2)
+        let all_msgs = self.state.active_messages();
+        let top_level: Vec<_> = all_msgs.iter().filter(|m| m.thread_id.is_none()).collect();
+        let mut msg_col = widget::column::with_capacity(top_level.len() + 2)
             .spacing(6)
             .width(Length::Fill);
 
-        if self.state.active_messages().is_empty() {
+        if top_level.is_empty() {
             msg_col = msg_col.push(
                 widget::container(muted_caption("No messages yet. Say hi!")).padding([10, 18]),
             );
         } else {
-            for (idx, msg) in self.state.active_messages().iter().enumerate() {
+            for msg in top_level {
                 let is_hovered = self.hovered_message_id == Some(msg.id);
                 let menu_anchor = self
                     .context_menu
@@ -1326,9 +1509,13 @@ impl App {
                     .get(&msg.id)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
+                let reply_count = all_msgs
+                    .iter()
+                    .filter(|m| m.thread_id == Some(msg.id))
+                    .count();
                 msg_col = msg_col.push(view_message_row(
                     msg,
-                    idx == 0,
+                    reply_count,
                     is_hovered,
                     menu_anchor,
                     reactions,
@@ -1364,7 +1551,125 @@ impl App {
         col.push(composer).into()
     }
 
-    fn view_thread_center(&self, title: &str, entity_key: Option<&str>) -> Element<'_, Message> {
+    fn view_search_center(&self) -> Element<'_, Message> {
+        let header = widget::row::with_children(vec![
+            nyar_button("← Back", BtnKind::Subtle, Message::BackToChannel),
+            widget::text::title3("Search & Quick Jump").into(),
+            widget::space::horizontal().into(),
+            tone_pill("Ctrl+K", Tone::Muted),
+        ])
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        let search_bar = widget::row::with_children(vec![
+            widget::text_input(
+                "Jump to channel or search messages (Enter)...",
+                &self.search_query,
+            )
+            .on_input(Message::SearchQueryChanged)
+            .on_submit(|_| Message::SubmitSearch)
+            .width(Length::Fill)
+            .into(),
+            nyar_button(
+                if self.search_loading {
+                    "Searching..."
+                } else {
+                    "Search"
+                },
+                BtnKind::Primary,
+                Message::SubmitSearch,
+            ),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let q_lower = self.search_query.trim().to_lowercase();
+        let mut results_col = widget::column::with_capacity(24).spacing(8);
+
+        let matching_channels: Vec<_> = self
+            .state
+            .channels
+            .iter()
+            .filter(|c| q_lower.is_empty() || c.name.to_lowercase().contains(&q_lower))
+            .collect();
+        if !matching_channels.is_empty() {
+            results_col = results_col.push(muted_caption("CHANNELS"));
+            for ch in matching_channels {
+                let btn = widget::button::custom(
+                    widget::container(widget::text::body(format!("# {}", ch.name)).size(15))
+                        .width(Length::Fill)
+                        .padding([8, 12])
+                        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
+                )
+                .width(Length::Fill)
+                .padding(0)
+                .class(flat_hover_button_class(TOKENS.radius_sm))
+                .on_press(Message::SelectChannel(ch.id));
+                results_col = results_col.push(btn);
+            }
+        }
+
+        if !self.search_results.is_empty() {
+            results_col = results_col.push(h_hairline());
+            results_col = results_col.push(muted_caption("MESSAGE MATCHES (FTS5)"));
+            for hit in &self.search_results {
+                let ch_label = self
+                    .state
+                    .channels
+                    .iter()
+                    .find(|c| c.id == hit.channel_id)
+                    .map(|c| format!("#{}", c.name))
+                    .unwrap_or_else(|| "#channel".into());
+                let card = widget::column::with_children(vec![
+                    widget::row::with_children(vec![
+                        tone_caption(&hit.author_name, Tone::Brand),
+                        muted_caption(&ch_label),
+                        widget::space::horizontal().into(),
+                        muted_caption(&hit.created_at.format("%H:%M").to_string()),
+                    ])
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into(),
+                    widget::text::body(hit.snippet.clone()).size(14).into(),
+                ])
+                .spacing(4);
+                let btn = widget::button::custom(
+                    widget::container(card)
+                        .width(Length::Fill)
+                        .padding([10, 12])
+                        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
+                )
+                .width(Length::Fill)
+                .padding(0)
+                .class(flat_hover_button_class(TOKENS.radius_sm))
+                .on_press(Message::SelectChannel(hit.channel_id));
+                results_col = results_col.push(btn);
+            }
+        } else if !q_lower.is_empty() && !self.search_loading {
+            results_col = results_col.push(muted_caption("Press Enter to search message history."));
+        }
+
+        widget::container(
+            widget::column::with_children(vec![
+                header.into(),
+                h_hairline(),
+                search_bar.into(),
+                widget::scrollable(results_col).height(Length::Fill).into(),
+            ])
+            .spacing(12),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding([0, 22])
+        .into()
+    }
+
+    fn view_thread_center(
+        &self,
+        thread_id: Option<EntityId>,
+        title: &str,
+        entity_key: Option<&str>,
+    ) -> Element<'_, Message> {
         let ch_name = self
             .state
             .active_channel()
@@ -1420,88 +1725,91 @@ impl App {
             col = col.push(tone_caption(toast, Tone::Brand));
         }
 
-        let bot_steps = widget::container(
-            widget::column::with_children(vec![
-                widget::row::with_children(vec![
-                    widget::button::link("ops-agent")
-                        .on_press(Message::OpenProfile("ops-agent".into()))
-                        .into(),
-                    tone_pill("LLM Triage", Tone::Brand),
-                    muted_caption("14:10"),
-                ])
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into(),
-                colored_caption(
-                    "✓ Checked Grafana (5xx +4.2% in eu-west)",
-                    to_color(TOKENS.success),
-                ),
-                colored_caption(
-                    "✓ Correlated with deploy:payments:v1.42 (4m ago)",
-                    to_color(TOKENS.success),
-                ),
-                widget::text::body(
-                    "Likely caused by timeout regression in checkout-worker. Recommend rolling back canary.",
-                )
-                .into(),
-                widget::row::with_children(vec![
-                    nyar_button(
-                        "Approve Rollback",
-                        BtnKind::Danger,
-                        Message::CardActionClicked("Approve Rollback".into()),
-                    ),
-                    nyar_button(
-                        "Mark Noise",
-                        BtnKind::Subtle,
-                        Message::CardActionClicked("Mark Noise".into()),
-                    ),
-                ])
-                .spacing(8)
-                .into(),
-            ])
-            .spacing(6),
-        )
-        .width(Length::Fill)
-        .padding(12)
-        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md));
+        let mut replies_col = widget::column::with_capacity(16).spacing(10);
 
-        let alice_reply = widget::column::with_children(vec![
-            widget::row::with_children(vec![
-                widget::button::link("alice")
-                    .on_press(Message::OpenProfile("alice".into()))
-                    .into(),
-                muted_caption("14:11"),
-            ])
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
-            widget::text::body("Checking traces now, holding canary at 50% until we verify.")
-                .into(),
-        ])
-        .spacing(2);
+        if let Some(tid) = thread_id {
+            let all_msgs = self.state.active_messages();
+            if let Some(parent) = all_msgs.iter().find(|m| m.id == tid) {
+                let parent_box = widget::container(
+                    widget::column::with_children(vec![
+                        widget::row::with_children(vec![
+                            tone_caption(parent.author.display_name(), Tone::Brand),
+                            muted_caption(&parent.created_at.format("%H:%M").to_string()),
+                        ])
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                        widget::text::body(
+                            parent
+                                .content
+                                .as_plaintext()
+                                .unwrap_or("[encrypted message]")
+                                .to_string(),
+                        )
+                        .size(15)
+                        .into(),
+                    ])
+                    .spacing(4),
+                )
+                .width(Length::Fill)
+                .padding(12)
+                .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_md));
+                replies_col = replies_col.push(parent_box);
+            }
+
+            let replies: Vec<_> = all_msgs
+                .iter()
+                .filter(|m| m.thread_id == Some(tid))
+                .collect();
+            if replies.is_empty() {
+                replies_col =
+                    replies_col.push(muted_caption("No replies yet. Start the thread below."));
+            } else {
+                for reply in replies {
+                    let item = widget::column::with_children(vec![
+                        widget::row::with_children(vec![
+                            widget::button::link(reply.author.display_name().to_string())
+                                .padding(0)
+                                .on_press(Message::OpenProfile(
+                                    reply.author.display_name().to_string(),
+                                ))
+                                .into(),
+                            muted_caption(&reply.created_at.format("%H:%M").to_string()),
+                        ])
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                        widget::text::body(
+                            reply
+                                .content
+                                .as_plaintext()
+                                .unwrap_or("[encrypted message]")
+                                .to_string(),
+                        )
+                        .size(15)
+                        .into(),
+                    ])
+                    .spacing(3);
+                    replies_col = replies_col.push(item);
+                }
+            }
+        } else {
+            replies_col = replies_col.push(muted_caption("Live card discussion room."));
+        }
 
         let reply_composer = widget::row::with_children(vec![
             widget::text_input("Reply in thread…", &self.thread_draft)
                 .on_input(Message::ThreadDraftChanged)
+                .on_submit(|_| Message::SendThreadReply)
                 .width(Length::Fill)
                 .into(),
-            nyar_icon_button(
-                SVG_SEND,
-                BtnKind::Primary,
-                Message::CardActionClicked("Thread Reply".into()),
-            ),
+            nyar_icon_button(SVG_SEND, BtnKind::Primary, Message::SendThreadReply),
         ])
         .spacing(8);
 
         widget::container(
-            col.push(
-                widget::scrollable(
-                    widget::column::with_children(vec![bot_steps.into(), alice_reply.into()])
-                        .spacing(12),
-                )
-                .height(Length::Fill),
-            )
-            .push(reply_composer),
+            col.push(widget::scrollable(replies_col).height(Length::Fill))
+                .push(reply_composer),
         )
         .width(Length::Fill)
         .height(Length::Fill)

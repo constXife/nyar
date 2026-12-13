@@ -13,7 +13,7 @@ use crate::widgets::{
 
 pub fn view_message_row<'a>(
     msg: &'a ChatMessage,
-    show_demo_thread: bool,
+    reply_count: usize,
     is_hovered: bool,
     menu_anchor: Option<MenuAnchor>,
     reactions: &'a [(String, u32, bool)],
@@ -108,7 +108,13 @@ pub fn view_message_row<'a>(
                         emoji: "✅".into(),
                     },
                 ),
-                quick_emoji_btn("↩", Message::OpenMessageThread(body_text.clone())),
+                quick_emoji_btn(
+                    "↩",
+                    Message::OpenMessageThread {
+                        thread_id: msg_id,
+                        title: body_text.clone(),
+                    },
+                ),
                 more_btn,
             ])
             .spacing(4)
@@ -132,7 +138,7 @@ pub fn view_message_row<'a>(
         .push(header_slot)
         .push(widget::text::body(body_text.clone()).size(16));
 
-    if !reactions.is_empty() || show_demo_thread {
+    if !reactions.is_empty() || reply_count > 0 {
         let mut meta_items: Vec<Element<'a, Message>> = reactions
             .iter()
             .map(|(emoji, count, reacted_by_me)| {
@@ -152,10 +158,19 @@ pub fn view_message_row<'a>(
             })
             .collect();
 
-        if show_demo_thread {
+        if reply_count > 0 {
+            let label = if reply_count == 1 {
+                "1 reply →".to_string()
+            } else {
+                format!("{reply_count} replies →")
+            };
             meta_items.push(
-                widget::button::link("2 replies →")
-                    .on_press(Message::OpenMessageThread(body_text))
+                widget::button::link(label)
+                    .padding(0)
+                    .on_press(Message::OpenMessageThread {
+                        thread_id: msg_id,
+                        title: body_text,
+                    })
                     .into(),
             );
         }
@@ -236,7 +251,10 @@ fn view_message_context_menu(msg: &ChatMessage) -> Element<'_, Message> {
             "↩",
             "Reply",
             false,
-            Message::OpenMessageThread(body_text.clone()),
+            Message::OpenMessageThread {
+                thread_id: msg_id,
+                title: body_text.clone(),
+            },
         ),
         context_menu_item(
             "✎",

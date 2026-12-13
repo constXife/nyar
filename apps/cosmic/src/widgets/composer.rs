@@ -28,7 +28,7 @@ pub fn view_composer<'a>(
     ch_name: &str,
     draft_content: &'a text_editor::Content,
     draft_text: &str,
-    attachments: &'a [String],
+    attachments: &'a [(String, Option<String>)],
     popover_state: ComposerPopover,
 ) -> Element<'a, Message> {
     let mut box_col = widget::column::with_capacity(4).spacing(10);
@@ -37,7 +37,7 @@ pub fn view_composer<'a>(
         let chips: Vec<Element<'a, Message>> = attachments
             .iter()
             .enumerate()
-            .map(|(idx, name)| {
+            .map(|(idx, (name, _))| {
                 let chip = widget::row::with_children(vec![
                     muted_caption(&format!("📎 {name}")),
                     widget::button::link("×")
@@ -163,15 +163,23 @@ pub fn view_composer<'a>(
 }
 
 fn view_attach_popup<'a>() -> Element<'a, Message> {
-    let items = [
-        ("📎", "File or Image", "eu-west-5xx-trace.log (14 KB)"),
-        ("</>", "Code / Log Snippet", "stacktrace.rs (42 lines)"),
-        ("◉", "Live Card", "live-card-draft.json"),
+    let items: [(&str, &str, Message); 3] = [
+        ("📎", "File or Image", Message::PickAttachmentFile),
+        (
+            "</>",
+            "Code / Log Snippet",
+            Message::InsertDraftSnippet("```\n\n```".into()),
+        ),
+        (
+            "◉",
+            "Live Card",
+            Message::AttachDemoFile("live-card-draft.json".into()),
+        ),
     ];
     let mut pop = widget::column::with_capacity(items.len() + 1)
         .spacing(4)
         .push(muted_caption("ATTACH"));
-    for (glyph, label, sample) in items {
+    for (glyph, label, msg) in items {
         let row = widget::row::with_children(vec![
             widget::container(widget::text::body(glyph).size(15))
                 .width(Length::Fixed(24.0))
@@ -187,7 +195,7 @@ fn view_attach_popup<'a>() -> Element<'a, Message> {
                 .width(Length::Fill)
                 .padding(0)
                 .class(flat_hover_button_class(TOKENS.radius_md))
-                .on_press(Message::AttachDemoFile(sample.into()));
+                .on_press(msg);
         pop = pop.push(btn);
     }
     popup_card(pop, Length::Fixed(256.0))

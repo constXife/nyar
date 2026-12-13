@@ -394,17 +394,23 @@ pub fn view_sidebar<'a>(
     ])
     .spacing(4);
 
-    let quick_jump = widget::container(
-        widget::row::with_children(vec![
-            muted_caption("Search or jump…"),
-            widget::space::horizontal().into(),
-            tone_pill("Ctrl+K", Tone::Muted),
-        ])
-        .align_y(Alignment::Center),
+    let quick_jump = widget::button::custom(
+        widget::container(
+            widget::row::with_children(vec![
+                muted_caption("Search or jump…"),
+                widget::space::horizontal().into(),
+                tone_pill("Ctrl+K", Tone::Muted),
+            ])
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm)),
     )
     .width(Length::Fill)
-    .padding([8, 12])
-    .style(|theme: &cosmic::Theme| elevated_box(theme, TOKENS.radius_sm));
+    .padding(0)
+    .class(flat_hover_button_class(TOKENS.radius_sm))
+    .on_press(Message::ToggleSearch);
 
     let add_ch_btn = widget::button::custom(
         widget::container(muted_caption("+"))
@@ -463,7 +469,7 @@ pub fn view_sidebar<'a>(
     let all_cards = state.all_cards();
     let active_thread_key = match center_view {
         CenterView::Thread { entity_key, .. } => entity_key.as_deref(),
-        CenterView::Channel => None,
+        CenterView::Channel | CenterView::Search => None,
     };
 
     for ch in &state.channels {
