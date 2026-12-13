@@ -839,9 +839,15 @@ async fn oidc_callback(
     let preferred_handle = info
         .preferred_username
         .as_deref()
+        .map(|u| u.split('@').next().unwrap_or(u))
+        .filter(|s| !s.trim().is_empty())
         .or_else(|| info.email.as_deref().and_then(|e| e.split('@').next()))
         .unwrap_or("user");
-    let display_name = info.name.as_deref().unwrap_or(preferred_handle);
+    let display_name = info
+        .name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(preferred_handle);
 
     let user = state
         .services

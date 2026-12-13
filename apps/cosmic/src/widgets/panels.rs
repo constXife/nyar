@@ -293,23 +293,17 @@ fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message>
 
     let header = widget::column::with_children(vec![
         muted_caption(&format!("WORKSPACE · {}", ws.name.to_uppercase())),
+        widget::text::title4(ws.display_name.as_str()).into(),
         widget::row::with_children(vec![
-            widget::text::title4(ws.display_name.as_str()).into(),
-            widget::space::horizontal().into(),
             tone_pill(&format!("@{}", ws.handle), Tone::Brand),
-        ])
-        .align_y(Alignment::Center)
-        .into(),
-        muted_caption(&ws.role_label),
-        widget::row::with_children(vec![
             colored_caption("●", dot_color),
             muted_caption(&ws.custom_status),
         ])
-        .spacing(6)
+        .spacing(8)
         .align_y(Alignment::Center)
         .into(),
     ])
-    .spacing(4);
+    .spacing(5);
 
     let statuses = [
         PresenceStatus::Online,
@@ -364,14 +358,7 @@ fn view_self_profile_popup<'a>(ws: &'a WorkspaceProfile) -> Element<'a, Message>
         h_hairline(),
         status_col.into(),
         h_hairline(),
-        action_btn(
-            "Edit profile for this workspace",
-            Message::CardActionClicked(format!("Edit @{} profile in {}", ws.handle, ws.name)),
-        ),
-        action_btn(
-            "Notifications & alerts",
-            Message::CardActionClicked(format!("Notification prefs for {}", ws.name)),
-        ),
+        action_btn("Settings & active devices", Message::OpenSettings),
         h_hairline(),
         widget::button::custom(
             widget::container(tone_caption("Sign out", Tone::Danger))
@@ -432,7 +419,11 @@ pub fn view_sidebar<'a>(
             );
         }
     }
-    let workspace_header = widget::column::with_children(ws_header_items).spacing(4);
+    let workspace_header =
+        widget::container(widget::column::with_children(ws_header_items).spacing(4))
+            .width(Length::Fill)
+            .height(Length::Fixed(42.0))
+            .align_y(Alignment::Center);
 
     let quick_jump = widget::button::custom(
         widget::container(
@@ -643,8 +634,8 @@ pub fn view_sidebar<'a>(
 
     let mut sidebar_items: Vec<Element<'_, Message>> = vec![
         workspace_header.into(),
+        h_hairline(),
         quick_jump.into(),
-        widget::container(h_hairline()).padding([4, 0]).into(),
         general_col.into(),
     ];
     if has_payments_channels {

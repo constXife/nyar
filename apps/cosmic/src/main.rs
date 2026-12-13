@@ -1602,13 +1602,15 @@ impl App {
         .class(flat_hover_button_class(TOKENS.radius_sm))
         .on_press(Message::ToggleMembersPanel);
 
-        let mut header_items: Vec<Element<'_, Message>> = vec![
-            widget::column::with_children(vec![
-                widget::text::title3(format!("#{ch_name}")).into(),
-                muted_caption("Team updates, deploys & live incidents"),
-            ])
+        let mut title_col = widget::column::with_capacity(2)
             .spacing(2)
-            .into(),
+            .push(widget::text::title3(format!("#{ch_name}")));
+        if self.workspace_members.is_empty() {
+            title_col = title_col.push(muted_caption("Team updates, deploys & live incidents"));
+        }
+
+        let mut header_items: Vec<Element<'_, Message>> = vec![
+            title_col.into(),
             widget::space::horizontal().into(),
             voice_btn,
             members_btn.into(),
@@ -1627,6 +1629,8 @@ impl App {
                 .align_y(Alignment::Center),
         )
         .width(Length::Fill)
+        .height(Length::Fixed(42.0))
+        .align_y(Alignment::Center)
         .padding([0, 22]);
 
         let mut col = widget::column::with_capacity(7)
@@ -1666,9 +1670,21 @@ impl App {
             .width(Length::Fill);
 
         if top_level.is_empty() {
-            msg_col = msg_col.push(
-                widget::container(muted_caption("No messages yet. Say hi!")).padding([10, 18]),
-            );
+            msg_col = msg_col
+                .height(Length::Fill)
+                .push(widget::space::vertical())
+                .push(
+                    widget::container(
+                        widget::column::with_children(vec![
+                            widget::text::title2(format!("#{ch_name}")).into(),
+                            muted_caption(&format!(
+                                "This is the start of #{ch_name}. Send a message below to get started."
+                            )),
+                        ])
+                        .spacing(6),
+                    )
+                    .padding([16, 22]),
+                );
         } else {
             for msg in top_level {
                 let is_hovered = self.hovered_message_id == Some(msg.id);
