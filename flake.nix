@@ -35,6 +35,7 @@
         fontconfig
         freetype
         openssl
+        aws-lc
         sqlcipher
       ];
 
@@ -88,7 +89,10 @@
         doCheck = false;
 
         nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = [ pkgs.openssl ];
+        buildInputs = with pkgs; [
+          openssl
+          aws-lc
+        ];
 
         meta = with pkgs.lib; {
           description = "CLI client for nyar";
